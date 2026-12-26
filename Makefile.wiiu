@@ -1,26 +1,50 @@
-# Wii U build (devkitPro devkitPPC + wut). NOT YET TESTED ON A REAL BUILD.
+# Wii U build (devkitPro devkitPPC + wut).
 # Usage: make -f Makefile.wiiu   (needs DEVKITPRO and DEVKITPPC set)
+#
+# Source list mirrors the upstream noop configuration (see Makefile), which builds
+# natively. The desktop CLI entry point is left out; src/wiiu/main.c provides main().
 
 TARGET   := cinnamon
 BUILD    := build/wiiu
-DEFINES  := -DENABLE_WAD14 -DENABLE_WAD16 -DENABLE_WAD17 -DENABLE_WIIU_RENDERER -D__WIIU__
-INCLUDES := -Isrc -Isrc/backends -Isrc/wiiu -Ivendor -Ivendor/stb/ds -Ivendor/stb/image -Ivendor/stb/vorbis -Ivendor/miniaudio -Ivendor/glad/include
+
+DEFINES  := -DENABLE_WAD14 -DENABLE_WAD16 -DENABLE_WAD17 \
+            -DENABLE_WIIU_RENDERER -DENABLE_NOOP_RENDERER -DUSE_NOOP -D__WIIU__ \
+            -DENABLE_PHYSICS -DBOX2D_DISABLE_SIMD -DB2_SINGLE_THREADED \
+            -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_STDIO \
+            -DUSE_WUFFS_IMGDEC -DBUTTERSCOTCH_VIDEO_NULL \
+            -DBUTTERSCOTCH_COMMIT_DATE=\"unknown\" -DBUTTERSCOTCH_COMMIT_HASH=\"unknown\"
+
+INCLUDES := -I. -Isrc -Isrc/backends -Isrc/wiiu -Isrc/cli -Isrc/image -Isrc/default_font -Isrc/video \
+            -Ivendor -Ivendor/stb/ds -Ivendor/stb/image -Ivendor/stb/vorbis \
+            -Ivendor/md5 -Ivendor/sha1 -Ivendor/base64 -Ivendor/bzip2 -Ivendor/miniz \
+            -Ivendor/box2d/include -Ivendor/wuffs -Ivendor/miniaudio -Ivendor/glad/include
 
 SRCS := $(wildcard src/*.c) \
         $(wildcard src/default_font/*.c) \
         $(wildcard src/image/*.c) \
-        $(wildcard src/nativeScripts/*/*.c) \
-        src/wiiu/main.c src/wiiu/platform.c src/wiiu/wiiu_renderer.c \
-        vendor/bzip2/*.c vendor/miniz/*.c
+        $(shell find src/nativeScripts -name '*.c') \
+        $(filter-out vendor/box2d/src/timer.c,$(wildcard vendor/box2d/src/*.c)) \
+        $(filter-out src/physics/physics.c,$(wildcard src/physics/*.c)) \
+        src/physics/physics.c \
+        src/video/null_video.c \
+        src/cli/args.c src/cli/menu.c \
+        $(wildcard vendor/bzip2/*.c) $(wildcard vendor/miniz/*.c) \
+        vendor/md5/md5.c vendor/sha1/sha1.c vendor/base64/base64.c \
+        src/wiiu/main.c src/wiiu/platform.c src/wiiu/wiiu_renderer.c
 
 OBJS := $(patsubst %.c,$(BUILD)/%.o,$(SRCS))
 
-CC      := $(DEVKITPPC)/bin/powerpc-eabi-gcc
 # wut headers (gx2/*.h, whb/*.h, coreinit/*.h) live under $(DEVKITPRO)/wut/include.
 # Set explicitly rather than via pkg-config, which failed silently in CI.
 WUT_INCLUDES := -I$(DEVKITPRO)/wut/include
+
+CC      := $(DEVKITPPC)/bin/powerpc-eabi-gcc
 CFLAGS  := -std=gnu11 -O2 -g -mcpu=750 -meabi -mhard-float $(DEFINES) $(INCLUDES) $(WUT_INCLUDES) -specs=$(DEVKITPRO)/wut/share/wut.specs
 LDFLAGS := -specs=$(DEVKITPRO)/wut/share/wut.specs
+
+.PHONY: all clean
+
+all: $(BUILD)/$(TARGET).rpx
 
 $(BUILD)/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -34,5 +58,3 @@ $(BUILD)/$(TARGET).rpx: $(BUILD)/$(TARGET).elf
 
 clean:
 	rm -rf build
-
-.PHONY: clean
