@@ -1,0 +1,9 @@
+build/
+*.wuhb
+*.rpx
+*.elf
+# Game files are never committed. Copy your own data.win and assets next to the built binary.
+data.win
+*.win
+*.unx
+chapter1_windows/
