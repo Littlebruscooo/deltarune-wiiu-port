@@ -3,6 +3,9 @@
 #include "data_win.h"
 #include "vm.h"
 #include "loop.h"
+#ifdef ENABLE_WIIU_RENDERER
+#include "wiiu/wiiu_renderer.h"
+#endif
 
 #include "platformdefs.h"
 #include "stdio_compat.h"
@@ -903,6 +906,11 @@ int loop(CommandLineArgs args, const char *argv0) {
 #ifdef ENABLE_NOOP_RENDERER
         if (gfx == NOOP) {
             renderer = NoopRenderer_create();
+        }
+#endif
+#ifdef ENABLE_WIIU_RENDERER
+        if (gfx == WIIU) {
+            renderer = WiiURenderer_create();
         }
 #endif
 #ifdef ENABLE_LEGACY_GL
