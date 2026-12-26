@@ -1,6 +1,9 @@
 // Wii U renderer skeleton. Copied from noop_renderer.c; GX2 drawing functions replace the no-op bodies.
 #include "wiiu_renderer.h"
 
+#include <whb/gfx.h>
+#include <gx2/clear.h>
+
 #include "common.h"
 #include "renderer.h"
 #include "vm_builtins.h"
@@ -71,9 +74,20 @@ static void wiiuDestroy(Renderer *renderer) {
     free(wiiu);
 }
 
-static void wiiuBeginFrame(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t gameW, MAYBE_UNUSED int32_t gameH, MAYBE_UNUSED int32_t windowW, MAYBE_UNUSED int32_t windowH) {}
-static void wiiuEndFrameInit(MAYBE_UNUSED Renderer *renderer) {}
-static void wiiuEndFrameEnd(MAYBE_UNUSED Renderer *renderer) {}
+// Wii U frame loop via WHB helpers (libwhb). Matches the reference backend's calls.
+static uint32_t g_clearColor = 0x000000;
+static float g_clearAlpha = 1.0f;
+
+static void wiiuBeginFrame(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t gameW, MAYBE_UNUSED int32_t gameH, MAYBE_UNUSED int32_t windowW, MAYBE_UNUSED int32_t windowH) {
+    WHBGfxBeginRender();
+    WHBGfxBeginRenderTV();
+}
+static void wiiuEndFrameInit(MAYBE_UNUSED Renderer *renderer) {
+    WHBGfxFinishRenderTV();
+}
+static void wiiuEndFrameEnd(MAYBE_UNUSED Renderer *renderer) {
+    WHBGfxFinishRender();
+}
 static void wiiuBeginView(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t viewX, MAYBE_UNUSED int32_t viewY, MAYBE_UNUSED int32_t viewW, MAYBE_UNUSED int32_t viewH, MAYBE_UNUSED int32_t portX, MAYBE_UNUSED int32_t portY, MAYBE_UNUSED int32_t portW, MAYBE_UNUSED int32_t portH, MAYBE_UNUSED float viewAngle) {}
 static void wiiuEndView(MAYBE_UNUSED Renderer *renderer) {}
 static void wiiuApplyProjection(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED const Matrix4f *viewMatrix, MAYBE_UNUSED const Matrix4f *projectionMatrix) {}
@@ -93,7 +107,16 @@ static void wiiuDrawTriangle(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED float
 static void wiiuDrawText(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED const char *text, MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale, MAYBE_UNUSED float angleDeg, MAYBE_UNUSED float lineSeparation) {}
 static void wiiuDrawTextColor(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED const char *text, MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale, MAYBE_UNUSED float angleDeg, MAYBE_UNUSED int32_t c1, MAYBE_UNUSED int32_t c2, MAYBE_UNUSED int32_t c3, MAYBE_UNUSED int32_t c4, MAYBE_UNUSED float alpha, MAYBE_UNUSED float lineSeparation) {}
 static void wiiuFlush(MAYBE_UNUSED Renderer *renderer) {}
-static void wiiuClearScreen(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED uint32_t color, MAYBE_UNUSED float alpha) {}
+static void wiiuClearScreen(MAYBE_UNUSED Renderer *renderer, uint32_t color, float alpha) {
+    g_clearColor = color;
+    g_clearAlpha = alpha;
+    GX2ColorBuffer *tv = WHBGfxGetTVColourBuffer();
+    GX2ClearColor(tv,
+        ((color >> 16) & 0xFF) / 255.0f,
+        ((color >> 8) & 0xFF) / 255.0f,
+        (color & 0xFF) / 255.0f,
+        alpha);
+}
 
 static int32_t wiiuCreateSpriteFromSurface(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID, MAYBE_UNUSED int32_t x, MAYBE_UNUSED int32_t y, MAYBE_UNUSED int32_t w, MAYBE_UNUSED int32_t h, MAYBE_UNUSED bool removeback, MAYBE_UNUSED bool smooth, MAYBE_UNUSED int32_t xorig, MAYBE_UNUSED int32_t yorig) {
     return -1;
