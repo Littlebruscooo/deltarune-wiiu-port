@@ -16,7 +16,10 @@ SRCS := $(wildcard src/*.c) \
 OBJS := $(patsubst %.c,$(BUILD)/%.o,$(SRCS))
 
 CC      := $(DEVKITPPC)/bin/powerpc-eabi-gcc
-CFLAGS  := -std=gnu11 -O2 -g -mcpu=750 -meabi -mhard-float $(DEFINES) $(INCLUDES) $(shell $(DEVKITPRO)/portlibs/ppc/bin/powerpc-eabi-pkg-config --cflags wut 2>/dev/null)
+# wut headers (gx2/*.h, whb/*.h, coreinit/*.h) live under $(DEVKITPRO)/wut/include.
+# Set explicitly rather than via pkg-config, which failed silently in CI.
+WUT_INCLUDES := -I$(DEVKITPRO)/wut/include
+CFLAGS  := -std=gnu11 -O2 -g -mcpu=750 -meabi -mhard-float $(DEFINES) $(INCLUDES) $(WUT_INCLUDES) -specs=$(DEVKITPRO)/wut/share/wut.specs
 LDFLAGS := -specs=$(DEVKITPRO)/wut/share/wut.specs
 
 $(BUILD)/%.o: %.c
