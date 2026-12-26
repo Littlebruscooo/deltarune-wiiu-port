@@ -1,387 +1,1644 @@
-// Wii U renderer skeleton. Copied from noop_renderer.c; GX2 drawing functions replace the no-op bodies.
 #include "wiiu_renderer.h"
 
-#include <whb/gfx.h>
+#include "textured_quad_gsh.h"
+
 #include <gx2/clear.h>
+#include <gx2/display.h>
+#include <gx2/aperture.h>
+#include <gx2/context.h>
+#include <gx2/draw.h>
+#include <gx2/enum.h>
+#include <gx2/event.h>
+#include <gx2/mem.h>
+#include <gx2/registers.h>
+#include <gx2/shaders.h>
+#include <gx2/state.h>
+#include <gx2/surface.h>
+#include <gx2/swap.h>
+#include <gx2/texture.h>
+#include <gx2/utils.h>
+#include <gx2r/buffer.h>
+#include <gx2r/draw.h>
+#include <gx2r/surface.h>
+#include <coreinit/memdefaultheap.h>
+#include <coreinit/time.h>
 
-#include "common.h"
-#include "renderer.h"
-#include "vm_builtins.h"
-#include "runner.h"
-#include "data_win.h"
-#include "utils.h"
-#include "log.h"
-
+#include <math.h>
+#include <limits.h>
+#include <malloc.h>
+#include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-// ===[ WiiURenderer Struct ]===
+#include "../matrix_math.h"
+#include <stb/image/stb_image.h>
+#include "../text_utils.h"
+#include "../utils.h"
 
-typedef struct {
-    Renderer base; // Must be first field for struct embedding
+#define WIIU_MAX_QUADS 4096
+#define WIIU_VERTICES_PER_QUAD 6
 
-    // Minimal surface bookkeeping so surface_exists / get_width etc. behave sanely
-    int32_t *surfaceWidths;
-    int32_t *surfaceHeights;
-    bool *surfaceExistsFlag;
-    uint32_t surfaceCount;
-    uint32_t surfaceCapacity;
+// Render to the full Wii U scan-buffer width and center the game's 4:3 image inside it.
+#define WIIU_RENDER_WIDTH  854
+#define WIIU_RENDER_HEIGHT 480
 
-    // GPU state shadows (returned by getters, mutated by setters)
-    bool blendEnable;
-    int32_t blendMode;
-    BlendFactors blendFactors;
-    bool alphaTestEnable;
-    uint8_t alphaTestRef;
-    bool colorWriteR, colorWriteG, colorWriteB, colorWriteA;
-    bool fogEnable;
-    uint32_t fogColor;
-} WiiURenderer;
+__attribute__((weak)) void WiiURenderer_platformBootLog(const char* message) {
+    (void) message;
+}
 
-// Helpers
-static void wiiuEnsureSurfaceCapacity(WiiURenderer *wiiu, uint32_t needed) {
-    if (needed <= wiiu->surfaceCapacity) return;
-    uint32_t newCap = wiiu->surfaceCapacity ? wiiu->surfaceCapacity * 2 : 16;
-    while (newCap < needed) newCap *= 2;
-    wiiu->surfaceWidths = (int32_t *)safeRealloc(wiiu->surfaceWidths, newCap * sizeof(int32_t));
-    wiiu->surfaceHeights = (int32_t *)safeRealloc(wiiu->surfaceHeights, newCap * sizeof(int32_t));
-    wiiu->surfaceExistsFlag = (bool *)safeRealloc(wiiu->surfaceExistsFlag, newCap * sizeof(bool));
-    for (uint32_t i = wiiu->surfaceCapacity; i < newCap; i++) {
-        wiiu->surfaceWidths[i] = 0;
-        wiiu->surfaceHeights[i] = 0;
-        wiiu->surfaceExistsFlag[i] = false;
+static void WiiURenderer_bootLog(const char* message) {
+    WiiURenderer_platformBootLog(message);
+}
+
+static void WiiURenderer_releaseTextureBlob(DataWin* dataWin, uint32_t index);
+static void WiiURenderer_emitVertex(WiiURenderer* renderer, WiiUVec2 clip, float u, float v, uint32_t color, float alpha);
+static void WiiURenderer_computeOutputLayout(WiiUPresentLayout* layout, uint32_t outputWidth, uint32_t outputHeight, uint32_t sourceWidth, uint32_t sourceHeight, bool preferIntegerScale);
+static bool WiiURenderer_initLinearTexture(GX2Texture* texture, uint32_t width, uint32_t height);
+static void WiiURenderer_destroyRenderTarget(WiiURenderTarget* target);
+static bool WiiURenderer_initRenderTarget(WiiURenderTarget* target, uint32_t width, uint32_t height);
+static void WiiURenderer_ensureSceneTarget(WiiURenderer* renderer, uint32_t width, uint32_t height);
+static void WiiURenderer_computeIntegerBlitRect(uint32_t sourceWidth, uint32_t sourceHeight, uint32_t targetWidth, uint32_t targetHeight, float* left, float* top, float* right, float* bottom);
+static bool WiiURenderer_ensureVertexCapacity(WiiURenderer* renderer, uint32_t neededVertices);
+static bool WiiURenderer_mapVertexBuffer(WiiURenderer* renderer);
+
+static void* WiiURenderer_gpuAlloc(size_t alignment, size_t size) {
+    return MEMAllocFromDefaultHeapEx((uint32_t) size, (int32_t) alignment);
+}
+
+static void WiiURenderer_gpuFree(void* ptr) {
+    if (ptr != NULL) {
+        MEMFreeToDefaultHeap(ptr);
     }
-    wiiu->surfaceCapacity = newCap;
-    if (needed > wiiu->surfaceCount) wiiu->surfaceCount = needed;
 }
 
-// ===[ Vtable stubs ]===
-
-static void wiiuInit(Renderer *renderer, DataWin *dataWin) {
-    renderer->dataWin = dataWin;
-    Matrix4f world;
-    Matrix4f_identity(&world);
-    renderer->gmlMatrices[MATRIX_WORLD] = world;
-    logInfo("No-op renderer initialized\n");
+static double WiiURenderer_elapsedMs(OSTime start, OSTime end) {
+    return (double) OSTicksToMicroseconds(end - start) / 1000.0;
 }
 
-static void wiiuDestroy(Renderer *renderer) {
-    VMBuiltins_resetD3D(renderer);
-    WiiURenderer *wiiu = (WiiURenderer *)renderer;
-    free(wiiu->surfaceWidths);
-    free(wiiu->surfaceHeights);
-    free(wiiu->surfaceExistsFlag);
-    free(wiiu);
+static float WiiURenderer_snapPixel(float value) {
+    return floorf(value + 0.5f);
 }
 
-// Wii U frame loop via WHB helpers (libwhb). Matches the reference backend's calls.
-static uint32_t g_clearColor = 0x000000;
-static float g_clearAlpha = 1.0f;
+static void WiiURenderer_updatePresentLayout(WiiURenderer* renderer) {
+    uint32_t srcW = (renderer->frameWidth  > 0) ? (uint32_t) renderer->frameWidth  : 640u;
+    uint32_t srcH = (renderer->frameHeight > 0) ? (uint32_t) renderer->frameHeight : 480u;
+    WiiURenderer_computeOutputLayout(
+        &renderer->presentLayout,
+        WIIU_RENDER_WIDTH,
+        WIIU_RENDER_HEIGHT,
+        srcW,
+        srcH,
+        false
+    );
+}
 
-static void wiiuBeginFrame(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t gameW, MAYBE_UNUSED int32_t gameH, MAYBE_UNUSED int32_t windowW, MAYBE_UNUSED int32_t windowH) {
+static void WiiURenderer_computeOutputLayout(
+    WiiUPresentLayout* layout,
+    uint32_t outputWidth,
+    uint32_t outputHeight,
+    uint32_t sourceWidth,
+    uint32_t sourceHeight,
+    bool preferIntegerScale
+) {
+    if (layout == NULL || sourceWidth == 0 || sourceHeight == 0 || outputWidth == 0 || outputHeight == 0) {
+        return;
+    }
+
+    float fitScale = fminf(
+        (float) outputWidth / (float) sourceWidth,
+        (float) outputHeight / (float) sourceHeight
+    );
+    float scale = fitScale;
+
+    if (preferIntegerScale) {
+        float integerScale = floorf(fitScale);
+        if (integerScale >= 2.0f) {
+            scale = integerScale;
+        }
+    }
+
+    float targetWidth = (float) sourceWidth * scale;
+    float targetHeight = (float) sourceHeight * scale;
+    if (targetWidth > (float) outputWidth) targetWidth = (float) outputWidth;
+    if (targetHeight > (float) outputHeight) targetHeight = (float) outputHeight;
+
+    uint32_t snappedWidth = (uint32_t) lroundf(targetWidth);
+    uint32_t snappedHeight = (uint32_t) lroundf(targetHeight);
+    if (snappedWidth > outputWidth) snappedWidth = outputWidth;
+    if (snappedHeight > outputHeight) snappedHeight = outputHeight;
+
+    layout->targetWidth = (float) snappedWidth;
+    layout->targetHeight = (float) snappedHeight;
+    layout->xOffset = (outputWidth - snappedWidth) / 2u;
+    layout->yOffset = (outputHeight - snappedHeight) / 2u;
+}
+
+void WiiURenderer_refreshOutputState(WiiURenderer* renderer) {
+    if (renderer == NULL) return;
+
+    WiiURenderer_updatePresentLayout(renderer);
+}
+
+
+
+static void WiiURenderer_destroyTexturePage(WiiUTexturePage* page) {
+    if (page->texture.surface.image != NULL) {
+        WiiURenderer_gpuFree(page->texture.surface.image);
+    }
+    memset(page, 0, sizeof(*page));
+}
+
+static void WiiURenderer_destroyRenderTarget(WiiURenderTarget* target) {
+    if (target->colorBuffer.surface.image != NULL) {
+        WiiURenderer_gpuFree(target->colorBuffer.surface.image);
+    }
+    memset(target, 0, sizeof(*target));
+}
+
+static bool WiiURenderer_initRenderTarget(WiiURenderTarget* target, uint32_t width, uint32_t height) {
+    memset(target, 0, sizeof(*target));
+
+    target->colorBuffer.surface.dim = GX2_SURFACE_DIM_TEXTURE_2D;
+    target->colorBuffer.surface.width = width;
+    target->colorBuffer.surface.height = height;
+    target->colorBuffer.surface.depth = 1;
+    target->colorBuffer.surface.mipLevels = 1;
+    target->colorBuffer.surface.format = GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8;
+    target->colorBuffer.surface.aa = GX2_AA_MODE1X;
+    target->colorBuffer.surface.use = GX2_SURFACE_USE_COLOR_BUFFER;
+    target->colorBuffer.surface.tileMode = GX2_TILE_MODE_DEFAULT;
+    GX2CalcSurfaceSizeAndAlignment(&target->colorBuffer.surface);
+    target->colorBuffer.surface.image = WiiURenderer_gpuAlloc(target->colorBuffer.surface.alignment, target->colorBuffer.surface.imageSize);
+    if (target->colorBuffer.surface.image == NULL) {
+        WiiURenderer_destroyRenderTarget(target);
+        return false;
+    }
+    memset(target->colorBuffer.surface.image, 0, target->colorBuffer.surface.imageSize);
+
+    target->colorBuffer.viewMip = 0;
+    target->colorBuffer.viewFirstSlice = 0;
+    target->colorBuffer.viewNumSlices = 1;
+    target->colorBuffer.aaBuffer = NULL;
+    target->colorBuffer.aaSize = 0;
+    GX2InitColorBufferRegs(&target->colorBuffer);
+    GX2Invalidate(
+        GX2_INVALIDATE_MODE_CPU | GX2_INVALIDATE_MODE_COLOR_BUFFER,
+        target->colorBuffer.surface.image,
+        target->colorBuffer.surface.imageSize
+    );
+
+    memset(&target->presentTexture, 0, sizeof(target->presentTexture));
+    target->presentTexture.surface = target->colorBuffer.surface;
+    target->presentTexture.viewFirstMip = 0;
+    target->presentTexture.viewNumMips = 1;
+    target->presentTexture.viewFirstSlice = 0;
+    target->presentTexture.viewNumSlices = 1;
+    target->presentTexture.compMap = GX2_COMP_MAP(GX2_SQ_SEL_R, GX2_SQ_SEL_G, GX2_SQ_SEL_B, GX2_SQ_SEL_A);
+    GX2InitTextureRegs(&target->presentTexture);
+
+    target->ready = true;
+    return true;
+}
+
+static void WiiURenderer_ensureSceneTarget(WiiURenderer* renderer, uint32_t width, uint32_t height) {
+    if (width == 0 || height == 0) return;
+
+    if (renderer->sceneTarget.ready &&
+        renderer->sceneTarget.colorBuffer.surface.width == width &&
+        renderer->sceneTarget.colorBuffer.surface.height == height) {
+        return;
+    }
+
+    WiiURenderer_destroyRenderTarget(&renderer->sceneTarget);
+    if (!WiiURenderer_initRenderTarget(&renderer->sceneTarget, width, height)) {
+        WiiURenderer_bootLog("wiiu_renderer: scene target allocation failed");
+    }
+}
+
+static void WiiURenderer_computeIntegerBlitRect(
+    uint32_t sourceWidth,
+    uint32_t sourceHeight,
+    uint32_t targetWidth,
+    uint32_t targetHeight,
+    float* left,
+    float* top,
+    float* right,
+    float* bottom
+) {
+    uint32_t scaleX = targetWidth / sourceWidth;
+    uint32_t scaleY = targetHeight / sourceHeight;
+    uint32_t scale = scaleX < scaleY ? scaleX : scaleY;
+    if (scale < 1u) scale = 1u;
+
+    uint32_t rectW = sourceWidth * scale;
+    uint32_t rectH = sourceHeight * scale;
+    uint32_t offX = (targetWidth - rectW) / 2u;
+    uint32_t offY = (targetHeight - rectH) / 2u;
+
+    *left = ((float) offX / (float) targetWidth) * 2.0f - 1.0f;
+    *right = ((float) (offX + rectW) / (float) targetWidth) * 2.0f - 1.0f;
+    *top = 1.0f - ((float) offY / (float) targetHeight) * 2.0f;
+    *bottom = 1.0f - ((float) (offY + rectH) / (float) targetHeight) * 2.0f;
+}
+
+
+static bool WiiURenderer_initLinearTexture(GX2Texture* texture, uint32_t width, uint32_t height) {
+    memset(texture, 0, sizeof(*texture));
+    texture->surface.dim = GX2_SURFACE_DIM_TEXTURE_2D;
+    texture->surface.width = width;
+    texture->surface.height = height;
+    texture->surface.depth = 1;
+    texture->surface.mipLevels = 1;
+    texture->surface.format = GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8;
+    texture->surface.aa = GX2_AA_MODE1X;
+    texture->surface.use = GX2_SURFACE_USE_TEXTURE;
+    texture->surface.tileMode = GX2_TILE_MODE_LINEAR_ALIGNED;
+    GX2CalcSurfaceSizeAndAlignment(&texture->surface);
+    texture->surface.image = WiiURenderer_gpuAlloc(texture->surface.alignment, texture->surface.imageSize);
+    if (texture->surface.image == NULL) {
+        memset(texture, 0, sizeof(*texture));
+        return false;
+    }
+    memset(texture->surface.image, 0, texture->surface.imageSize);
+    texture->viewFirstMip = 0;
+    texture->viewNumMips = 1;
+    texture->viewFirstSlice = 0;
+    texture->viewNumSlices = 1;
+    texture->compMap = GX2_COMP_MAP(GX2_SQ_SEL_R, GX2_SQ_SEL_G, GX2_SQ_SEL_B, GX2_SQ_SEL_A);
+    GX2InitTextureRegs(texture);
+    return true;
+}
+
+static bool WiiURenderer_uploadTexturePage(WiiUTexturePage* page, const uint8_t* pixels, uint32_t width, uint32_t height) {
+    WiiURenderer_destroyTexturePage(page);
+    if (pixels == NULL || width == 0 || height == 0) return false;
+    if (!WiiURenderer_initLinearTexture(&page->texture, width, height)) return false;
+
+    uint8_t* dst = (uint8_t*) page->texture.surface.image;
+    if (dst == NULL) {
+        WiiURenderer_destroyTexturePage(page);
+        return false;
+    }
+    memset(dst, 0, page->texture.surface.imageSize);
+    uint32_t dstPitchBytes = page->texture.surface.pitch * 4u;
+    for (uint32_t y = 0; y < height; ++y) {
+        memcpy(
+            dst + (size_t) y * (size_t) dstPitchBytes,
+            pixels + (size_t) y * (size_t) width * 4u,
+            (size_t) width * 4u
+        );
+    }
+    page->ready = true;
+    return true;
+}
+
+static void WiiURenderer_loadTexturePages(WiiURenderer* renderer, DataWin* dataWin) {
+    renderer->texturePageCount = dataWin->txtr.count;
+    if (renderer->texturePageCount > 0) {
+        renderer->texturePages = calloc(renderer->texturePageCount, sizeof(WiiUTexturePage));
+        if (renderer->texturePages == NULL) {
+            renderer->texturePageCount = 0;
+            WiiURenderer_bootLog("wiiu_renderer: texture page table allocation failed");
+            return;
+        }
+    }
+
+    repeat(renderer->texturePageCount, i) {
+        Texture* tex = &dataWin->txtr.textures[i];
+        if (tex->blobSize == 0) continue;
+        if (tex->blobSize > 50u * 1024u * 1024u) continue;
+
+        uint8_t* pngData = tex->blobData;
+        if (pngData == NULL) continue;
+
+        int width = 0, height = 0, channels = 0;
+        uint8_t* pixels = stbi_load_from_memory(pngData, (int) tex->blobSize,
+                                                 &width, &height, &channels, 4);
+
+        if (pixels == NULL) continue;
+
+        if (width > 0 && height > 0) {
+            WiiURenderer_uploadTexturePage(&renderer->texturePages[i], pixels,
+                                           (uint32_t) width, (uint32_t) height);
+        }
+        stbi_image_free(pixels);
+    }
+
+    repeat(renderer->texturePageCount, i) {
+        if (!renderer->texturePages[i].ready) continue;
+        GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE,
+                      renderer->texturePages[i].texture.surface.image,
+                      renderer->texturePages[i].texture.surface.imageSize);
+    }
+
+    {
+        const uint8_t whitePixel[4] = { 255, 255, 255, 255 };
+        WiiURenderer_uploadTexturePage(&renderer->whiteTexture, whitePixel, 1, 1);
+        GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE,
+                      renderer->whiteTexture.texture.surface.image,
+                      renderer->whiteTexture.texture.surface.imageSize);
+    }
+}
+
+static void WiiURenderer_freeTexturePages(WiiURenderer* renderer) {
+    repeat(renderer->texturePageCount, i) {
+        WiiURenderer_destroyTexturePage(&renderer->texturePages[i]);
+    }
+    free(renderer->texturePages);
+    renderer->texturePages = NULL;
+    renderer->texturePageCount = 0;
+    WiiURenderer_destroyTexturePage(&renderer->whiteTexture);
+}
+
+static void WiiURenderer_destroyVertexBuffer(WiiURenderer* renderer) {
+    if (renderer->batchVertices != NULL && GX2RBufferExists(&renderer->batchVertexBuffer)) {
+        GX2RUnlockBufferEx(&renderer->batchVertexBuffer, 0);
+    }
+    if (GX2RBufferExists(&renderer->batchVertexBuffer)) {
+        GX2RDestroyBufferEx(&renderer->batchVertexBuffer, 0);
+    }
+    renderer->batchVertices = NULL;
+    renderer->batchVertexCapacity = 0;
+}
+
+static bool WiiURenderer_ensureVertexCapacity(WiiURenderer* renderer, uint32_t neededVertices) {
+    uint32_t needed = renderer->batchVertexCount + neededVertices;
+    if (needed <= renderer->batchVertexCapacity) return true;
+
+    uint32_t newCapacity = renderer->batchVertexCapacity == 0 ? WIIU_MAX_QUADS * WIIU_VERTICES_PER_QUAD : renderer->batchVertexCapacity;
+    while (newCapacity < needed) {
+        newCapacity *= 2;
+    }
+
+    GX2RBuffer newVertexBuffer = { 0 };
+    newVertexBuffer.flags =
+        GX2R_RESOURCE_BIND_VERTEX_BUFFER |
+        GX2R_RESOURCE_USAGE_CPU_WRITE |
+        GX2R_RESOURCE_USAGE_GPU_READ |
+        GX2R_RESOURCE_USAGE_FORCE_MEM2;
+    newVertexBuffer.elemSize = sizeof(WiiUBatchVertex);
+    newVertexBuffer.elemCount = newCapacity;
+    if (!GX2RCreateBuffer(&newVertexBuffer)) {
+        WiiURenderer_bootLog("wiiu_renderer: failed to create GX2R vertex buffer");
+        return false;
+    }
+
+    WiiUBatchVertex* newVertices = (WiiUBatchVertex*) GX2RLockBufferEx(&newVertexBuffer, 0);
+    if (newVertices == NULL) {
+        WiiURenderer_bootLog("wiiu_renderer: failed to lock new GX2R vertex buffer");
+        GX2RDestroyBufferEx(&newVertexBuffer, 0);
+        return false;
+    }
+
+    if (renderer->batchVertices != NULL && renderer->batchVertexCount > 0) {
+        memcpy(newVertices, renderer->batchVertices, (size_t) renderer->batchVertexCount * sizeof(WiiUBatchVertex));
+    }
+
+    WiiURenderer_destroyVertexBuffer(renderer);
+    renderer->batchVertexBuffer = newVertexBuffer;
+    renderer->batchVertices = newVertices;
+    renderer->batchVertexCapacity = newCapacity;
+    return true;
+}
+
+static bool WiiURenderer_mapVertexBuffer(WiiURenderer* renderer) {
+    if (renderer->batchVertices == NULL && GX2RBufferExists(&renderer->batchVertexBuffer)) {
+        renderer->batchVertices = (WiiUBatchVertex*) GX2RLockBufferEx(&renderer->batchVertexBuffer, 0);
+        if (renderer->batchVertices == NULL) {
+            WiiURenderer_bootLog("wiiu_renderer: failed to lock GX2R vertex buffer");
+            return false;
+        }
+    }
+    return renderer->batchVertices != NULL;
+}
+
+static void WiiURenderer_releaseTextureBlob(DataWin* dataWin, uint32_t index) {
+    if (dataWin == NULL || index >= dataWin->txtr.count) return;
+
+    if (dataWin->txtr.textures[index].blobData != NULL) {
+        free(dataWin->txtr.textures[index].blobData);
+        dataWin->txtr.textures[index].blobData = NULL;
+    }
+}
+
+static void WiiURenderer_pushCommand(WiiURenderer* renderer, const WiiUQuadCommand* command) {
+    if (renderer->commandCount >= renderer->commandCapacity) {
+        uint32_t newCapacity = renderer->commandCapacity == 0 ? 1024 : renderer->commandCapacity * 2;
+        if (newCapacity > 8192) newCapacity = 8192;
+        if (renderer->commandCount >= newCapacity) return; // drop rather than crash
+        WiiUQuadCommand* newCommands = realloc(renderer->commands, (size_t) newCapacity * sizeof(WiiUQuadCommand));
+        if (newCommands == NULL) {
+            WiiURenderer_bootLog("wiiu_renderer: command buffer growth failed");
+            return;
+        }
+        renderer->commands = newCommands;
+        renderer->commandCapacity = newCapacity;
+    }
+    renderer->commands[renderer->commandCount++] = *command;
+}
+
+static void WiiURenderer_bindShader(WiiURenderer* renderer) {
+    GX2SetShaderMode(GX2_SHADER_MODE_UNIFORM_BLOCK);
+    GX2SetShaderModeEx(
+        renderer->shaderGroup.vertexShader->mode,
+        GX2GetVertexShaderGPRs(renderer->shaderGroup.vertexShader),
+        GX2GetVertexShaderStackEntries(renderer->shaderGroup.vertexShader),
+        0,
+        0,
+        GX2GetPixelShaderGPRs(renderer->shaderGroup.pixelShader),
+        GX2GetPixelShaderStackEntries(renderer->shaderGroup.pixelShader)
+    );
+    GX2SetFetchShader(&renderer->shaderGroup.fetchShader);
+    GX2SetVertexShader(renderer->shaderGroup.vertexShader);
+    GX2SetPixelShader(renderer->shaderGroup.pixelShader);
+    GX2SetPixelSampler(&renderer->sampler, renderer->textureUnit);
+    GX2SetStreamOutEnable(FALSE);
+}
+
+static void WiiURenderer_setCommonState(bool blendEnabled) {
+    GX2SetColorControl(GX2_LOGIC_OP_COPY, blendEnabled ? 0x1 : 0x0, FALSE, TRUE);
+    GX2SetBlendControl(
+        GX2_RENDER_TARGET_0,
+        GX2_BLEND_MODE_SRC_ALPHA,
+        GX2_BLEND_MODE_INV_SRC_ALPHA,
+        GX2_BLEND_COMBINE_MODE_ADD,
+        blendEnabled ? GX2_ENABLE : GX2_DISABLE,
+        GX2_BLEND_MODE_ONE,
+        GX2_BLEND_MODE_INV_SRC_ALPHA,
+        GX2_BLEND_COMBINE_MODE_ADD
+    );
+    GX2SetTargetChannelMasks(GX2_CHANNEL_MASK_RGBA, 0, 0, 0, 0, 0, 0, 0);
+    GX2SetDepthOnlyControl(FALSE, FALSE, GX2_COMPARE_FUNC_ALWAYS);
+    GX2SetCullOnlyControl(GX2_FRONT_FACE_CCW, FALSE, FALSE);
+    GX2SetAlphaTest(TRUE, GX2_COMPARE_FUNC_GREATER, 0.0f);
+}
+
+static void WiiURenderer_emitClipVertex(
+    WiiURenderer* renderer,
+    float clipX,
+    float clipY,
+    float u,
+    float v
+) {
+    uint32_t index = renderer->batchVertexCount++;
+    WiiUBatchVertex* vertex = &renderer->batchVertices[index];
+
+    vertex->x = clipX;
+    vertex->y = clipY;
+    vertex->z = 0.0f;
+    vertex->w = 1.0f;
+    vertex->u = u;
+    vertex->v = v;
+    vertex->r = 1.0f;
+    vertex->g = 1.0f;
+    vertex->b = 1.0f;
+    vertex->a = 1.0f;
+}
+
+static void WiiURenderer_emitSolidClipVertex(
+    WiiURenderer* renderer,
+    float clipX,
+    float clipY,
+    uint32_t color,
+    float alpha
+) {
+    WiiURenderer_emitVertex(
+        renderer,
+        (WiiUVec2) { clipX, clipY },
+        0.0f,
+        0.0f,
+        color,
+        alpha
+    );
+}
+
+static void WiiURenderer_flushVerticesWithTexture(WiiURenderer* renderer, uint32_t vertexCount, GX2Texture* texture) {
+    if (vertexCount == 0 || texture == NULL) return;
+
+    GX2SetPixelTexture(texture, renderer->textureUnit);
+
+    if (renderer->batchVertices != NULL) {
+        GX2RUnlockBufferEx(&renderer->batchVertexBuffer, 0);
+        renderer->batchVertices = NULL;
+    }
+    GX2RInvalidateBuffer(&renderer->batchVertexBuffer, 0);
+    GX2RSetAttributeBuffer(&renderer->batchVertexBuffer, 0, sizeof(WiiUBatchVertex), offsetof(WiiUBatchVertex, x));
+    GX2RSetAttributeBuffer(&renderer->batchVertexBuffer, 1, sizeof(WiiUBatchVertex), offsetof(WiiUBatchVertex, u));
+    GX2RSetAttributeBuffer(&renderer->batchVertexBuffer, 2, sizeof(WiiUBatchVertex), offsetof(WiiUBatchVertex, r));
+    GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLES, vertexCount, 0, 1);
+    GX2DrawDone();
+
+    renderer->perfFlushCount++;
+}
+
+static void WiiURenderer_flushVertices(WiiURenderer* renderer, uint32_t vertexCount, int32_t texturePageId) {
+    if (vertexCount == 0 || texturePageId < -1) return;
+
+    GX2Texture* texture = texturePageId < 0
+        ? &renderer->whiteTexture.texture
+        : &renderer->texturePages[texturePageId].texture;
+    WiiURenderer_flushVerticesWithTexture(renderer, vertexCount, texture);
+}
+
+static void WiiURenderer_renderLetterboxMasksToTarget(
+    WiiURenderer* renderer,
+    uint32_t targetWidth,
+    uint32_t targetHeight,
+    const WiiUPresentLayout* layout
+) {
+    uint32_t presentWidth = (uint32_t) lroundf(layout->targetWidth);
+    uint32_t presentHeight = (uint32_t) lroundf(layout->targetHeight);
+    if (presentWidth >= targetWidth && presentHeight >= targetHeight) return;
+
+    float left = ((float) layout->xOffset / (float) targetWidth) * 2.0f - 1.0f;
+    float right = ((float) (layout->xOffset + presentWidth) / (float) targetWidth) * 2.0f - 1.0f;
+    WiiURenderer_bindShader(renderer);
+    WiiURenderer_setCommonState(false);
+    GX2SetViewport(0.0f, 0.0f, (float) targetWidth, (float) targetHeight, 0.0f, 1.0f);
+    GX2SetScissor(0, 0, targetWidth, targetHeight);
+    if (!WiiURenderer_ensureVertexCapacity(renderer, 12)) return;
+    if (!WiiURenderer_mapVertexBuffer(renderer)) return;
+    renderer->batchVertexCount = 0;
+
+    #define WIIU_EMIT_MASK_QUAD(x0, y0, x1, y1) \
+        do { \
+            WiiURenderer_emitSolidClipVertex(renderer, (x0), (y0), 0x000000, 1.0f); \
+            WiiURenderer_emitSolidClipVertex(renderer, (x1), (y0), 0x000000, 1.0f); \
+            WiiURenderer_emitSolidClipVertex(renderer, (x0), (y1), 0x000000, 1.0f); \
+            WiiURenderer_emitSolidClipVertex(renderer, (x0), (y1), 0x000000, 1.0f); \
+            WiiURenderer_emitSolidClipVertex(renderer, (x1), (y0), 0x000000, 1.0f); \
+            WiiURenderer_emitSolidClipVertex(renderer, (x1), (y1), 0x000000, 1.0f); \
+        } while (0)
+
+    if (left > -1.0f) {
+        WIIU_EMIT_MASK_QUAD(-1.0f, 1.0f, left, -1.0f);
+    }
+    if (right < 1.0f) {
+        WIIU_EMIT_MASK_QUAD(right, 1.0f, 1.0f, -1.0f);
+    }
+
+    #undef WIIU_EMIT_MASK_QUAD
+
+    if (renderer->batchVertexCount > 0) {
+        WiiURenderer_flushVertices(renderer, renderer->batchVertexCount, -1);
+        renderer->batchVertexCount = 0;
+    }
+}
+
+static WiiUVec2 WiiURenderer_worldToGame(WiiURenderer* renderer, float worldX, float worldY) {
+    WiiUVec2 result;
+    result.x = (float) renderer->portX + (worldX - (float) renderer->viewX) * renderer->viewScaleX;
+    result.y = (float) renderer->portY + (worldY - (float) renderer->viewY) * renderer->viewScaleY;
+    return result;
+}
+
+static WiiUVec2 WiiURenderer_gameToClip(
+    const WiiURenderer* renderer,
+    WiiUVec2 point,
+    uint32_t targetWidth,
+    uint32_t targetHeight,
+    const WiiUPresentLayout* layout
+) {
+    WiiUVec2 result;
+    float targetX = (float) layout->xOffset +
+        ((point.x / (float) renderer->frameWidth) * layout->targetWidth);
+    float targetY = (float) layout->yOffset +
+        ((point.y / (float) renderer->frameHeight) * layout->targetHeight);
+    result.x = (targetX / (float) targetWidth) * 2.0f - 1.0f;
+    result.y = 1.0f - (targetY / (float) targetHeight) * 2.0f;
+    return result;
+}
+
+static void WiiURenderer_emitVertex(WiiURenderer* renderer, WiiUVec2 clip, float u, float v, uint32_t color, float alpha) {
+    uint32_t index = renderer->batchVertexCount++;
+    WiiUBatchVertex* vertex = &renderer->batchVertices[index];
+
+    vertex->x = clip.x;
+    vertex->y = clip.y;
+    vertex->z = 0.0f;
+    vertex->w = 1.0f;
+    vertex->u = u;
+    vertex->v = v;
+    vertex->r = (float) BGR_R(color) / 255.0f;
+    vertex->g = (float) BGR_G(color) / 255.0f;
+    vertex->b = (float) BGR_B(color) / 255.0f;
+    vertex->a = alpha;
+}
+
+static bool WiiURenderer_quadIntersectsView(
+    const WiiURenderer* renderer,
+    WiiUVec2 p00,
+    WiiUVec2 p10,
+    WiiUVec2 p01
+) {
+    WiiUVec2 p11 = {
+        p10.x + (p01.x - p00.x),
+        p10.y + (p01.y - p00.y)
+    };
+
+    float minX = fminf(fminf(p00.x, p10.x), fminf(p01.x, p11.x));
+    float maxX = fmaxf(fmaxf(p00.x, p10.x), fmaxf(p01.x, p11.x));
+    float minY = fminf(fminf(p00.y, p10.y), fminf(p01.y, p11.y));
+    float maxY = fmaxf(fmaxf(p00.y, p10.y), fmaxf(p01.y, p11.y));
+
+    float viewMinX = (float) renderer->portX;
+    float viewMinY = (float) renderer->portY;
+    float viewMaxX = viewMinX + (float) renderer->portW;
+    float viewMaxY = viewMinY + (float) renderer->portH;
+
+    return maxX >= viewMinX && minX <= viewMaxX && maxY >= viewMinY && minY <= viewMaxY;
+}
+
+static void WiiURenderer_appendQuad(
+    WiiURenderer* renderer,
+    int32_t texturePageId,
+    WiiUVec2 p00,
+    WiiUVec2 p10,
+    WiiUVec2 p01,
+    float u0,
+    float v0,
+    float u1,
+    float v1,
+    uint32_t color,
+    float alpha
+) {
+    if (renderer->frameWidth <= 0 || renderer->frameHeight <= 0) return;
+    if (!WiiURenderer_quadIntersectsView(renderer, p00, p10, p01)) return;
+
+    WiiUQuadCommand command;
+    memset(&command, 0, sizeof(command));
+    command.texturePageId = texturePageId;
+    command.gradient = false;
+    command.p00 = p00;
+    command.p10 = p10;
+    command.p01 = p01;
+    command.u0 = u0;
+    command.v0 = v0;
+    command.u1 = u1;
+    command.v1 = v1;
+    command.color0 = color;
+    command.color1 = color;
+    command.alpha = alpha;
+    WiiURenderer_pushCommand(renderer, &command);
+    renderer->queuedQuadCount++;
+}
+
+static void WiiURenderer_appendGradientQuad(
+    WiiURenderer* renderer,
+    int32_t texturePageId,
+    WiiUVec2 p00,
+    WiiUVec2 p10,
+    WiiUVec2 p01,
+    float u0,
+    float v0,
+    float u1,
+    float v1,
+    uint32_t color0,
+    uint32_t color1,
+    float alpha
+) {
+    if (renderer->frameWidth <= 0 || renderer->frameHeight <= 0) return;
+    if (!WiiURenderer_quadIntersectsView(renderer, p00, p10, p01)) return;
+
+    WiiUQuadCommand command;
+    memset(&command, 0, sizeof(command));
+    command.texturePageId = texturePageId;
+    command.gradient = true;
+    command.p00 = p00;
+    command.p10 = p10;
+    command.p01 = p01;
+    command.u0 = u0;
+    command.v0 = v0;
+    command.u1 = u1;
+    command.v1 = v1;
+    command.color0 = color0;
+    command.color1 = color1;
+    command.alpha = alpha;
+    WiiURenderer_pushCommand(renderer, &command);
+    renderer->queuedQuadCount++;
+}
+
+static void WiiURenderer_buildQuadVertices(
+    WiiURenderer* renderer,
+    const WiiUQuadCommand* command,
+    uint32_t targetWidth,
+    uint32_t targetHeight,
+    const WiiUPresentLayout* layout
+) {
+    if (!WiiURenderer_ensureVertexCapacity(renderer, WIIU_VERTICES_PER_QUAD)) return;
+    if (!WiiURenderer_mapVertexBuffer(renderer)) return;
+    WiiUVec2 c00 = WiiURenderer_gameToClip(renderer, command->p00, targetWidth, targetHeight, layout);
+    WiiUVec2 c10 = WiiURenderer_gameToClip(renderer, command->p10, targetWidth, targetHeight, layout);
+    WiiUVec2 c01 = WiiURenderer_gameToClip(renderer, command->p01, targetWidth, targetHeight, layout);
+    WiiUVec2 p11 = { command->p10.x + (command->p01.x - command->p00.x), command->p10.y + (command->p01.y - command->p00.y) };
+    WiiUVec2 c11 = WiiURenderer_gameToClip(renderer, p11, targetWidth, targetHeight, layout);
+
+    if (command->gradient) {
+        WiiURenderer_emitVertex(renderer, c00, command->u0, command->v0, command->color0, command->alpha);
+        WiiURenderer_emitVertex(renderer, c10, command->u1, command->v0, command->color1, command->alpha);
+        WiiURenderer_emitVertex(renderer, c01, command->u0, command->v1, command->color0, command->alpha);
+        WiiURenderer_emitVertex(renderer, c01, command->u0, command->v1, command->color0, command->alpha);
+        WiiURenderer_emitVertex(renderer, c10, command->u1, command->v0, command->color1, command->alpha);
+        WiiURenderer_emitVertex(renderer, c11, command->u1, command->v1, command->color1, command->alpha);
+    } else {
+        WiiURenderer_emitVertex(renderer, c00, command->u0, command->v0, command->color0, command->alpha);
+        WiiURenderer_emitVertex(renderer, c10, command->u1, command->v0, command->color0, command->alpha);
+        WiiURenderer_emitVertex(renderer, c01, command->u0, command->v1, command->color0, command->alpha);
+        WiiURenderer_emitVertex(renderer, c01, command->u0, command->v1, command->color0, command->alpha);
+        WiiURenderer_emitVertex(renderer, c10, command->u1, command->v0, command->color0, command->alpha);
+        WiiURenderer_emitVertex(renderer, c11, command->u1, command->v1, command->color0, command->alpha);
+    }
+}
+
+static void WiiURenderer_renderCommandsToTarget(
+    WiiURenderer* renderer,
+    uint32_t targetWidth,
+    uint32_t targetHeight,
+    const WiiUPresentLayout* layout
+) {
+    uint32_t presentWidth = (uint32_t) lroundf(layout->targetWidth);
+    uint32_t presentHeight = (uint32_t) lroundf(layout->targetHeight);
+
+    GX2SetViewport(0.0f, 0.0f, (float) targetWidth, (float) targetHeight, 0.0f, 1.0f);
+    GX2SetScissor(
+        layout->xOffset,
+        layout->yOffset,
+        presentWidth,
+        presentHeight
+    );
+    renderer->batchVertexCount = 0;
+
+    if (renderer->commandCount == 0) return;
+
+    WiiURenderer_bindShader(renderer);
+    WiiURenderer_setCommonState(true);
+    int32_t currentTexturePageId = INT32_MIN;
+
+    repeat(renderer->commandCount, i) {
+        WiiUQuadCommand* command = &renderer->commands[i];
+        if (renderer->batchVertexCount > 0 &&
+            (command->texturePageId != currentTexturePageId ||
+             renderer->batchVertexCount + WIIU_VERTICES_PER_QUAD > renderer->batchVertexCapacity)) {
+            WiiURenderer_flushVertices(renderer, renderer->batchVertexCount, currentTexturePageId);
+            renderer->batchVertexCount = 0;
+        }
+
+        currentTexturePageId = command->texturePageId;
+        WiiURenderer_buildQuadVertices(renderer, command, targetWidth, targetHeight, layout);
+    }
+
+    if (renderer->batchVertexCount > 0) {
+        WiiURenderer_flushVertices(renderer, renderer->batchVertexCount, currentTexturePageId);
+        renderer->batchVertexCount = 0;
+    }
+}
+
+static void WiiURenderer_renderCommandsToSceneTarget(WiiURenderer* renderer) {
+    if (!renderer->sceneTarget.ready) return;
+
+    uint32_t targetWidth = renderer->sceneTarget.colorBuffer.surface.width;
+    uint32_t targetHeight = renderer->sceneTarget.colorBuffer.surface.height;
+    WiiUPresentLayout layout = {
+        .targetWidth = (float) targetWidth,
+        .targetHeight = (float) targetHeight,
+        .xOffset = 0,
+        .yOffset = 0,
+    };
+
+    WiiURenderer_renderCommandsToTarget(renderer, targetWidth, targetHeight, &layout);
+    GX2DrawDone();
+    GX2Invalidate(
+        GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE,
+        renderer->sceneTarget.colorBuffer.surface.image,
+        renderer->sceneTarget.colorBuffer.surface.imageSize
+    );
+}
+
+static void WiiURenderer_renderPresentTextureToTarget(
+    WiiURenderer* renderer,
+    GX2ColorBuffer* targetBuffer,
+    uint32_t targetWidth,
+    uint32_t targetHeight,
+    const WiiUPresentLayout* layout,
+    GX2Texture* texture
+) {
+    if (targetBuffer == NULL || layout == NULL || texture == NULL) return;
+
+    uint32_t presentWidth = (uint32_t) lroundf(layout->targetWidth);
+    uint32_t presentHeight = (uint32_t) lroundf(layout->targetHeight);
+    if (presentWidth == 0 || presentHeight == 0) return;
+
+    float x0 = ((float) layout->xOffset / (float) targetWidth) * 2.0f - 1.0f;
+    float y0 = 1.0f - ((float) (layout->yOffset + presentHeight) / (float) targetHeight) * 2.0f;
+    float x1 = ((float) (layout->xOffset + presentWidth) / (float) targetWidth) * 2.0f - 1.0f;
+    float y1 = 1.0f - ((float) layout->yOffset / (float) targetHeight) * 2.0f;
+
+    GX2SetColorBuffer(targetBuffer, GX2_RENDER_TARGET_0);
+    WiiURenderer_bindShader(renderer);
+    WiiURenderer_setCommonState(false);
+    GX2SetAlphaTest(FALSE, GX2_COMPARE_FUNC_ALWAYS, 0.0f);
+    GX2SetViewport(0.0f, 0.0f, (float) targetWidth, (float) targetHeight, 0.0f, 1.0f);
+    GX2SetScissor(layout->xOffset, layout->yOffset, presentWidth, presentHeight);
+
+    if (!WiiURenderer_ensureVertexCapacity(renderer, WIIU_VERTICES_PER_QUAD)) return;
+    if (!WiiURenderer_mapVertexBuffer(renderer)) return;
+    renderer->batchVertexCount = 0;
+
+    WiiURenderer_emitClipVertex(renderer, x0, y1, 0.0f, 0.0f);
+    WiiURenderer_emitClipVertex(renderer, x1, y1, 1.0f, 0.0f);
+    WiiURenderer_emitClipVertex(renderer, x0, y0, 0.0f, 1.0f);
+    WiiURenderer_emitClipVertex(renderer, x0, y0, 0.0f, 1.0f);
+    WiiURenderer_emitClipVertex(renderer, x1, y1, 1.0f, 0.0f);
+    WiiURenderer_emitClipVertex(renderer, x1, y0, 1.0f, 1.0f);
+
+    WiiURenderer_flushVerticesWithTexture(renderer, renderer->batchVertexCount, texture);
+    renderer->batchVertexCount = 0;
+}
+
+static bool WiiURenderer_initShaderPipeline(WiiURenderer* renderer) {
+    memset(&renderer->shaderGroup, 0, sizeof(renderer->shaderGroup));
+    if (!WHBGfxLoadGFDShaderGroup(&renderer->shaderGroup, 0, resources_wiiu_shaders_textured_quad_gsh)) {
+        WiiURenderer_bootLog("wiiu_renderer: failed to load shader group");
+        return false;
+    }
+    if (!WHBGfxInitShaderAttribute(&renderer->shaderGroup, "aPosition", 0, offsetof(WiiUBatchVertex, x), GX2_ATTRIB_FORMAT_FLOAT_32_32_32_32)) {
+        WiiURenderer_bootLog("wiiu_renderer: failed to init aPosition");
+        WHBGfxFreeShaderGroup(&renderer->shaderGroup);
+        memset(&renderer->shaderGroup, 0, sizeof(renderer->shaderGroup));
+        return false;
+    }
+    if (!WHBGfxInitShaderAttribute(&renderer->shaderGroup, "aTexCoord", 0, offsetof(WiiUBatchVertex, u), GX2_ATTRIB_FORMAT_FLOAT_32_32)) {
+        WiiURenderer_bootLog("wiiu_renderer: failed to init aTexCoord");
+        WHBGfxFreeShaderGroup(&renderer->shaderGroup);
+        memset(&renderer->shaderGroup, 0, sizeof(renderer->shaderGroup));
+        return false;
+    }
+    if (!WHBGfxInitShaderAttribute(&renderer->shaderGroup, "aColour", 0, offsetof(WiiUBatchVertex, r), GX2_ATTRIB_FORMAT_FLOAT_32_32_32_32)) {
+        WiiURenderer_bootLog("wiiu_renderer: failed to init aColour");
+        WHBGfxFreeShaderGroup(&renderer->shaderGroup);
+        memset(&renderer->shaderGroup, 0, sizeof(renderer->shaderGroup));
+        return false;
+    }
+    if (!WHBGfxInitFetchShader(&renderer->shaderGroup)) {
+        WiiURenderer_bootLog("wiiu_renderer: failed to init fetch shader");
+        WHBGfxFreeShaderGroup(&renderer->shaderGroup);
+        memset(&renderer->shaderGroup, 0, sizeof(renderer->shaderGroup));
+        return false;
+    }
+
+    renderer->textureUnit = 0;
+    GX2InitSampler(&renderer->sampler, GX2_TEX_CLAMP_MODE_CLAMP, GX2_TEX_XY_FILTER_MODE_POINT);
+    GX2InitSamplerZMFilter(&renderer->sampler, GX2_TEX_Z_FILTER_MODE_NONE, GX2_TEX_MIP_FILTER_MODE_NONE);
+    renderer->shaderReady = true;
+    return true;
+}
+
+static void WiiURenderer_init(Renderer* base, DataWin* dataWin) {
+    WiiURenderer_bootLog("wiiu_renderer: init begin");
+    WiiURenderer* renderer = (WiiURenderer*) base;
+    base->dataWin = dataWin;
+
+    if (!WiiURenderer_initShaderPipeline(renderer)) {
+        return;
+    }
+
+    WiiURenderer_refreshOutputState(renderer);
+    WiiURenderer_bootLog("wiiu_renderer: manual present layout ready");
+
+    renderer->clearR = 0;
+    renderer->clearG = 0;
+    renderer->clearB = 0;
+
+    WiiURenderer_loadTexturePages(renderer, dataWin);
+    WiiURenderer_bootLog("wiiu_renderer: gpu path ready");
+    WiiURenderer_bootLog("wiiu_renderer: init end");
+}
+
+static void WiiURenderer_destroy(Renderer* base) {
+    WiiURenderer* renderer = (WiiURenderer*) base;
+
+    WiiURenderer_freeTexturePages(renderer);
+    WiiURenderer_destroyRenderTarget(&renderer->sceneTarget);
+    WiiURenderer_destroyVertexBuffer(renderer);
+    if (renderer->shaderReady) {
+        WHBGfxFreeShaderGroup(&renderer->shaderGroup);
+    }
+    free(renderer->commands);
+    free(renderer);
+}
+
+static void WiiURenderer_beginFrame(Renderer* base, int32_t gameW, int32_t gameH, int32_t windowW, int32_t windowH) {
+    (void) windowW;
+    (void) windowH;
+
+    WiiURenderer* renderer = (WiiURenderer*) base;
+    renderer->frameWidth = gameW;
+    renderer->frameHeight = gameH;
+    WiiURenderer_ensureSceneTarget(renderer, (uint32_t) gameW, (uint32_t) gameH);
+    WiiURenderer_updatePresentLayout(renderer);
+    renderer->viewX = 0;
+    renderer->viewY = 0;
+    renderer->viewW = gameW;
+    renderer->viewH = gameH;
+    renderer->portX = 0;
+    renderer->portY = 0;
+    renderer->portW = gameW;
+    renderer->portH = gameH;
+    renderer->viewScaleX = 1.0f;
+    renderer->viewScaleY = 1.0f;
+    renderer->commandCount = 0;
+    renderer->batchVertexCount = 0;
+    renderer->queuedQuadCount = 0;
+    if (renderer->commandCapacity > 2048 && renderer->commands != NULL) {
+        WiiUQuadCommand* resizedCommands = realloc(renderer->commands, (size_t) 2048 * sizeof(WiiUQuadCommand));
+        if (resizedCommands != NULL) {
+            renderer->commands = resizedCommands;
+            renderer->commandCapacity = 2048;
+        }
+    }
+}
+
+static void WiiURenderer_beginView(Renderer* base, int32_t viewX, int32_t viewY, int32_t viewW, int32_t viewH, int32_t portX, int32_t portY, int32_t portW, int32_t portH, float viewAngle) {
+    (void) viewAngle;
+
+    WiiURenderer* renderer = (WiiURenderer*) base;
+    renderer->viewX = viewX;
+    renderer->viewY = viewY;
+    renderer->viewW = viewW != 0 ? viewW : 1;
+    renderer->viewH = viewH != 0 ? viewH : 1;
+    renderer->portX = portX;
+    renderer->portY = portY;
+    renderer->portW = portW;
+    renderer->portH = portH;
+    renderer->viewScaleX = (float) portW / (float) renderer->viewW;
+    renderer->viewScaleY = (float) portH / (float) renderer->viewH;
+}
+
+static void WiiURenderer_endView(Renderer* base) {
+    (void) base;
+}
+
+static void WiiURenderer_beginGUI(Renderer* base, int32_t guiW, int32_t guiH, int32_t portX, int32_t portY, int32_t portW, int32_t portH) {
+    WiiURenderer_beginView(base, 0, 0, guiW, guiH, portX, portY, portW, portH, 0.0f);
+}
+
+static void WiiURenderer_endGUI(Renderer* base) {
+    WiiURenderer_endView(base);
+}
+
+static void WiiURenderer_endFrame(Renderer* base) {
+    WiiURenderer* renderer = (WiiURenderer*) base;
+    GX2ColorBuffer* tvScan = WHBGfxGetTVColourBuffer();
+    GX2ColorBuffer* drcScan = WHBGfxGetDRCColourBuffer();
+    bool traceFrame = renderer->debugFrameIndex < 2;
+    if (!renderer->shaderReady || tvScan == NULL || drcScan == NULL) {
+        WiiURenderer_bootLog("wiiu_renderer: missing scan buffers");
+        return;
+    }
+
+    if (renderer->debugFrameIndex < 12) {
+        char summary[160];
+        snprintf(
+            summary,
+            sizeof(summary),
+            "wiiu_renderer: frame=%u cmds=%u quads=%u frame=%dx%d view=%d,%d %dx%d port=%d,%d %dx%d",
+            renderer->debugFrameIndex,
+            renderer->commandCount,
+            renderer->queuedQuadCount,
+            renderer->frameWidth,
+            renderer->frameHeight,
+            renderer->viewX,
+            renderer->viewY,
+            renderer->viewW,
+            renderer->viewH,
+            renderer->portX,
+            renderer->portY,
+            renderer->portW,
+            renderer->portH
+        );
+        WiiURenderer_bootLog(summary);
+
+        uint32_t sampleCount = renderer->commandCount < 8 ? renderer->commandCount : 8;
+        for (uint32_t i = 0; i < sampleCount; ++i) {
+            WiiUQuadCommand* command = &renderer->commands[i];
+            char detail[256];
+            snprintf(
+                detail,
+                sizeof(detail),
+                "wiiu_renderer: cmd[%u] tex=%d uv=(%.4f,%.4f)-(%.4f,%.4f) p00=(%.1f,%.1f) p10=(%.1f,%.1f) p01=(%.1f,%.1f) alpha=%.3f color=%06X grad=%d",
+                i,
+                command->texturePageId,
+                command->u0,
+                command->v0,
+                command->u1,
+                command->v1,
+                command->p00.x,
+                command->p00.y,
+                command->p10.x,
+                command->p10.y,
+                command->p01.x,
+                command->p01.y,
+                command->alpha,
+                command->color0 & 0xFFFFFFu,
+                command->gradient ? 1 : 0
+            );
+            WiiURenderer_bootLog(detail);
+        }
+    }
+
+    OSTime tvStart = 0;
+    OSTime tvEnd = 0;
+    OSTime drcStart = 0;
+    OSTime drcEnd = 0;
+    WiiUPresentLayout tvLayout = { 0 };
+    WiiUPresentLayout drcLayout = { 0 };
+    GX2ContextState* tvContext = WHBGfxGetTVContextState();
+
+    if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: before WHBGfxBeginRender");
     WHBGfxBeginRender();
+    if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: after WHBGfxBeginRender");
+    WiiURenderer_refreshOutputState(renderer);
+    WiiURenderer_computeOutputLayout(
+        &drcLayout,
+        drcScan->surface.width,
+        drcScan->surface.height,
+        (uint32_t) renderer->frameWidth,
+        (uint32_t) renderer->frameHeight,
+        false
+    );
+    WiiURenderer_computeOutputLayout(
+        &tvLayout,
+        tvScan->surface.width,
+        tvScan->surface.height,
+        (uint32_t) renderer->frameWidth,
+        (uint32_t) renderer->frameHeight,
+        true
+    );
+
+    tvStart = OSGetTime();
+    if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: before WHBGfxBeginRenderTV");
     WHBGfxBeginRenderTV();
-}
-static void wiiuEndFrameInit(MAYBE_UNUSED Renderer *renderer) {
+    if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: after WHBGfxBeginRenderTV");
+
+    GX2SetColorBuffer(&renderer->sceneTarget.colorBuffer, GX2_RENDER_TARGET_0);
+    GX2SetViewport(
+        0.0f,
+        0.0f,
+        (float) renderer->sceneTarget.colorBuffer.surface.width,
+        (float) renderer->sceneTarget.colorBuffer.surface.height,
+        0.0f,
+        1.0f
+    );
+    GX2SetScissor(0, 0, renderer->sceneTarget.colorBuffer.surface.width, renderer->sceneTarget.colorBuffer.surface.height);
+    GX2ClearColor(
+        &renderer->sceneTarget.colorBuffer,
+        (float) renderer->clearR / 255.0f,
+        (float) renderer->clearG / 255.0f,
+        (float) renderer->clearB / 255.0f,
+        1.0f
+    );
+    if (tvContext != NULL) {
+        GX2SetContextState(tvContext);
+    }
+    GX2SetColorBuffer(&renderer->sceneTarget.colorBuffer, GX2_RENDER_TARGET_0);
+    WiiURenderer_renderCommandsToSceneTarget(renderer);
+    GX2SetColorBuffer(tvScan, GX2_RENDER_TARGET_0);
+    GX2SetViewport(0.0f, 0.0f, (float) tvScan->surface.width, (float) tvScan->surface.height, 0.0f, 1.0f);
+    GX2SetScissor(0, 0, tvScan->surface.width, tvScan->surface.height);
+    WHBGfxClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    WiiURenderer_renderPresentTextureToTarget(
+        renderer,
+        tvScan,
+        tvScan->surface.width,
+        tvScan->surface.height,
+        &tvLayout,
+        &renderer->sceneTarget.presentTexture
+    );
+    if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: before WHBGfxFinishRenderTV");
     WHBGfxFinishRenderTV();
-}
-static void wiiuEndFrameEnd(MAYBE_UNUSED Renderer *renderer) {
+    if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: after WHBGfxFinishRenderTV");
+    tvEnd = OSGetTime();
+
+    drcStart = OSGetTime();
+    if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: before WHBGfxBeginRenderDRC");
+    WHBGfxBeginRenderDRC();
+    if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: after WHBGfxBeginRenderDRC");
+    GX2SetScissor(0, 0, drcScan->surface.width, drcScan->surface.height);
+    WHBGfxClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    WiiURenderer_renderPresentTextureToTarget(
+        renderer,
+        drcScan,
+        drcScan->surface.width,
+        drcScan->surface.height,
+        &drcLayout,
+        &renderer->sceneTarget.presentTexture
+    );
+    if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: before WHBGfxFinishRenderDRC");
+    WHBGfxFinishRenderDRC();
+    if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: after WHBGfxFinishRenderDRC");
+    if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: before GX2DrawDone");
+    GX2DrawDone();
+    if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: after GX2DrawDone");
+    drcEnd = OSGetTime();
+    if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: before WHBGfxFinishRender");
     WHBGfxFinishRender();
-}
-static void wiiuBeginView(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t viewX, MAYBE_UNUSED int32_t viewY, MAYBE_UNUSED int32_t viewW, MAYBE_UNUSED int32_t viewH, MAYBE_UNUSED int32_t portX, MAYBE_UNUSED int32_t portY, MAYBE_UNUSED int32_t portW, MAYBE_UNUSED int32_t portH, MAYBE_UNUSED float viewAngle) {}
-static void wiiuEndView(MAYBE_UNUSED Renderer *renderer) {}
-static void wiiuApplyProjection(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED const Matrix4f *viewMatrix, MAYBE_UNUSED const Matrix4f *projectionMatrix) {}
-static void wiiuBeginGUI(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t guiW, MAYBE_UNUSED int32_t guiH, MAYBE_UNUSED int32_t portX, MAYBE_UNUSED int32_t portY, MAYBE_UNUSED int32_t portW, MAYBE_UNUSED int32_t portH, MAYBE_UNUSED int32_t targetSurfaceId) {}
-static void wiiuSetGuiProjection(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t guiW, MAYBE_UNUSED int32_t guiH, MAYBE_UNUSED int32_t portW, MAYBE_UNUSED int32_t portH, MAYBE_UNUSED bool renderingToUserSurface) {}
-static void wiiuEndGUI(MAYBE_UNUSED Renderer *renderer) {}
+    if (traceFrame) WiiURenderer_bootLog("wiiu_renderer: after WHBGfxFinishRender");
 
-static void wiiuDrawSprite(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t tpagIndex, MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float originX, MAYBE_UNUSED float originY, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale, MAYBE_UNUSED float angleDeg, MAYBE_UNUSED uint32_t color, MAYBE_UNUSED float alpha) {}
-static void wiiuDrawSpritePart(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t tpagIndex, MAYBE_UNUSED float srcOffX, MAYBE_UNUSED float srcOffY, MAYBE_UNUSED float srcW, MAYBE_UNUSED float srcH, MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale, MAYBE_UNUSED float angleDeg, MAYBE_UNUSED float pivotX, MAYBE_UNUSED float pivotY, MAYBE_UNUSED uint32_t color, MAYBE_UNUSED float alpha) {}
-static void wiiuDrawSpritePartColor(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t tpagIndex, MAYBE_UNUSED float srcOffX, MAYBE_UNUSED float srcOffY, MAYBE_UNUSED float srcW, MAYBE_UNUSED float srcH, MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale, MAYBE_UNUSED float angleDeg, MAYBE_UNUSED float pivotX, MAYBE_UNUSED float pivotY, MAYBE_UNUSED uint32_t color1, MAYBE_UNUSED uint32_t color2, MAYBE_UNUSED uint32_t color3, MAYBE_UNUSED uint32_t color4, MAYBE_UNUSED float alpha) {}
-static void wiiuDrawSpritePos(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t tpagIndex, MAYBE_UNUSED float x1, MAYBE_UNUSED float y1, MAYBE_UNUSED float x2, MAYBE_UNUSED float y2, MAYBE_UNUSED float x3, MAYBE_UNUSED float y3, MAYBE_UNUSED float x4, MAYBE_UNUSED float y4, MAYBE_UNUSED float alpha) {}
-static void wiiuDrawRectangle(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED float x1, MAYBE_UNUSED float y1, MAYBE_UNUSED float x2, MAYBE_UNUSED float y2, MAYBE_UNUSED uint32_t color, MAYBE_UNUSED float alpha, MAYBE_UNUSED bool outline) {}
-static void wiiuDrawRectangleColor(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED float x1, MAYBE_UNUSED float y1, MAYBE_UNUSED float x2, MAYBE_UNUSED float y2, MAYBE_UNUSED uint32_t color1, MAYBE_UNUSED uint32_t color2, MAYBE_UNUSED uint32_t color3, MAYBE_UNUSED uint32_t color4, MAYBE_UNUSED float alpha, MAYBE_UNUSED bool outline) {}
-static void wiiuDrawLine(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED float x1, MAYBE_UNUSED float y1, MAYBE_UNUSED float x2, MAYBE_UNUSED float y2, MAYBE_UNUSED float width, MAYBE_UNUSED uint32_t color, MAYBE_UNUSED float alpha) {}
-static void wiiuDrawLineColor(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED float x1, MAYBE_UNUSED float y1, MAYBE_UNUSED float x2, MAYBE_UNUSED float y2, MAYBE_UNUSED float width, MAYBE_UNUSED uint32_t color1, MAYBE_UNUSED uint32_t color2, MAYBE_UNUSED float alpha) {}
-static void wiiuDrawTriangle(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED float x1, MAYBE_UNUSED float y1, MAYBE_UNUSED float x2, MAYBE_UNUSED float y2, MAYBE_UNUSED float x3, MAYBE_UNUSED float y3, MAYBE_UNUSED uint32_t color1, MAYBE_UNUSED uint32_t color2, MAYBE_UNUSED uint32_t color3, MAYBE_UNUSED float alpha, MAYBE_UNUSED bool outline) {}
-static void wiiuDrawText(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED const char *text, MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale, MAYBE_UNUSED float angleDeg, MAYBE_UNUSED float lineSeparation) {}
-static void wiiuDrawTextColor(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED const char *text, MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale, MAYBE_UNUSED float angleDeg, MAYBE_UNUSED int32_t c1, MAYBE_UNUSED int32_t c2, MAYBE_UNUSED int32_t c3, MAYBE_UNUSED int32_t c4, MAYBE_UNUSED float alpha, MAYBE_UNUSED float lineSeparation) {}
-static void wiiuFlush(MAYBE_UNUSED Renderer *renderer) {}
-static void wiiuClearScreen(MAYBE_UNUSED Renderer *renderer, uint32_t color, float alpha) {
-    g_clearColor = color;
-    g_clearAlpha = alpha;
-    GX2ColorBuffer *tv = WHBGfxGetTVColourBuffer();
-    GX2ClearColor(tv,
-        ((color >> 16) & 0xFF) / 255.0f,
-        ((color >> 8) & 0xFF) / 255.0f,
-        (color & 0xFF) / 255.0f,
-        alpha);
+    renderer->perfSceneMs += 0.0;
+    renderer->perfRenderTvMs += WiiURenderer_elapsedMs(tvStart, tvEnd);
+    renderer->perfRenderDrcMs += WiiURenderer_elapsedMs(drcStart, drcEnd);
+    renderer->perfQuadCount += renderer->queuedQuadCount;
+    renderer->perfFrameCount++;
+
+    if (renderer->perfFrameCount >= 60) {
+        char perfBuffer[256];
+        snprintf(
+            perfBuffer,
+            sizeof(perfBuffer),
+            "wiiu_renderer: avg over %u frames scene=%.2fms tv=%.2fms drc=%.2fms total=%.2fms quads=%u flush=%u",
+            renderer->perfFrameCount,
+            renderer->perfSceneMs / (double) renderer->perfFrameCount,
+            renderer->perfRenderTvMs / (double) renderer->perfFrameCount,
+            renderer->perfRenderDrcMs / (double) renderer->perfFrameCount,
+            (renderer->perfSceneMs + renderer->perfRenderTvMs + renderer->perfRenderDrcMs) / (double) renderer->perfFrameCount,
+            renderer->perfQuadCount / renderer->perfFrameCount,
+            renderer->perfFlushCount / renderer->perfFrameCount
+        );
+        WiiURenderer_bootLog(perfBuffer);
+        renderer->perfFrameCount = 0;
+        renderer->perfSceneMs = 0.0;
+        renderer->perfRenderTvMs = 0.0;
+        renderer->perfRenderDrcMs = 0.0;
+        renderer->perfFlushCount = 0;
+        renderer->perfQuadCount = 0;
+    }
+
+    renderer->debugFrameIndex++;
 }
 
-static int32_t wiiuCreateSpriteFromSurface(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID, MAYBE_UNUSED int32_t x, MAYBE_UNUSED int32_t y, MAYBE_UNUSED int32_t w, MAYBE_UNUSED int32_t h, MAYBE_UNUSED bool removeback, MAYBE_UNUSED bool smooth, MAYBE_UNUSED int32_t xorig, MAYBE_UNUSED int32_t yorig) {
+static void WiiURenderer_drawSprite(Renderer* base, int32_t tpagIndex, float x, float y, float originX, float originY, float xscale, float yscale, float angleDeg, uint32_t color, float alpha) {
+    WiiURenderer* renderer = (WiiURenderer*) base;
+    DataWin* dataWin = base->dataWin;
+    if (tpagIndex < 0 || (uint32_t) tpagIndex >= dataWin->tpag.count) return;
+
+    TexturePageItem* tpag = &dataWin->tpag.items[tpagIndex];
+    if (tpag->texturePageId < 0 || (uint32_t) tpag->texturePageId >= renderer->texturePageCount) return;
+    if (!renderer->texturePages[tpag->texturePageId].ready) return;
+
+    GX2Texture* page = &renderer->texturePages[tpag->texturePageId].texture;
+    x = WiiURenderer_snapPixel(x);
+    y = WiiURenderer_snapPixel(y);
+    float localX0 = (float) tpag->targetX - originX;
+    float localY0 = (float) tpag->targetY - originY;
+    float localX1 = localX0 + (float) tpag->sourceWidth;
+    float localY1 = localY0 + (float) tpag->sourceHeight;
+
+    float angleRad = -angleDeg * ((float) M_PI / 180.0f);
+    Matrix4f transform;
+    Matrix4f_setTransform2D(&transform, x, y, xscale, yscale, angleRad);
+
+    float w0x, w0y, w1x, w1y, w2x, w2y;
+    Matrix4f_transformPoint(&transform, localX0, localY0, &w0x, &w0y);
+    Matrix4f_transformPoint(&transform, localX1, localY0, &w1x, &w1y);
+    Matrix4f_transformPoint(&transform, localX0, localY1, &w2x, &w2y);
+
+    WiiURenderer_appendQuad(
+        renderer,
+        tpag->texturePageId,
+        WiiURenderer_worldToGame(renderer, w0x, w0y),
+        WiiURenderer_worldToGame(renderer, w1x, w1y),
+        WiiURenderer_worldToGame(renderer, w2x, w2y),
+        (float) tpag->sourceX / (float) page->surface.width,
+        (float) tpag->sourceY / (float) page->surface.height,
+        (float) (tpag->sourceX + tpag->sourceWidth) / (float) page->surface.width,
+        (float) (tpag->sourceY + tpag->sourceHeight) / (float) page->surface.height,
+        color,
+        alpha
+    );
+}
+
+static void WiiURenderer_drawSpritePart(Renderer* base, int32_t tpagIndex, int32_t srcOffX, int32_t srcOffY, int32_t srcW, int32_t srcH, float x, float y, float xscale, float yscale, float angleDeg, float pivotX, float pivotY, uint32_t color, float alpha) {
+    WiiURenderer* renderer = (WiiURenderer*) base;
+    DataWin* dataWin = base->dataWin;
+    (void) angleDeg;
+    (void) pivotX;
+    (void) pivotY;
+    if (tpagIndex < 0 || (uint32_t) tpagIndex >= dataWin->tpag.count) return;
+
+    TexturePageItem* tpag = &dataWin->tpag.items[tpagIndex];
+    if (tpag->texturePageId < 0 || (uint32_t) tpag->texturePageId >= renderer->texturePageCount) return;
+    if (!renderer->texturePages[tpag->texturePageId].ready) return;
+
+    GX2Texture* page = &renderer->texturePages[tpag->texturePageId].texture;
+    x = WiiURenderer_snapPixel(x);
+    y = WiiURenderer_snapPixel(y);
+    float x1 = x + (float) srcW * xscale;
+    float y1 = y + (float) srcH * yscale;
+    WiiURenderer_appendQuad(
+        renderer,
+        tpag->texturePageId,
+        WiiURenderer_worldToGame(renderer, x, y),
+        WiiURenderer_worldToGame(renderer, x1, y),
+        WiiURenderer_worldToGame(renderer, x, y1),
+        (float) (tpag->sourceX + srcOffX) / (float) page->surface.width,
+        (float) (tpag->sourceY + srcOffY) / (float) page->surface.height,
+        (float) (tpag->sourceX + srcOffX + srcW) / (float) page->surface.width,
+        (float) (tpag->sourceY + srcOffY + srcH) / (float) page->surface.height,
+        color,
+        alpha
+    );
+}
+
+static void WiiURenderer_drawRectangle(Renderer* base, float x1, float y1, float x2, float y2, uint32_t color, float alpha, bool outline) {
+    WiiURenderer* renderer = (WiiURenderer*) base;
+
+    if (outline) {
+        renderer->base.vtable->drawLine(base, x1, y1, x2, y1, 1.0f, color, alpha);
+        renderer->base.vtable->drawLine(base, x2, y1, x2, y2, 1.0f, color, alpha);
+        renderer->base.vtable->drawLine(base, x2, y2, x1, y2, 1.0f, color, alpha);
+        renderer->base.vtable->drawLine(base, x1, y2, x1, y1, 1.0f, color, alpha);
+        return;
+    }
+
+    WiiURenderer_appendQuad(
+        renderer,
+        -1,
+        WiiURenderer_worldToGame(renderer, x1, y1),
+        WiiURenderer_worldToGame(renderer, x2, y1),
+        WiiURenderer_worldToGame(renderer, x1, y2),
+        0.0f,
+        0.0f,
+        1.0f,
+        1.0f,
+        color,
+        alpha
+    );
+}
+
+static void WiiURenderer_drawLine(Renderer* base, float x1, float y1, float x2, float y2, float width, uint32_t color, float alpha) {
+    WiiURenderer* renderer = (WiiURenderer*) base;
+
+    WiiUVec2 p0 = WiiURenderer_worldToGame(renderer, x1, y1);
+    WiiUVec2 p1 = WiiURenderer_worldToGame(renderer, x2, y2);
+    x1 = p0.x;
+    y1 = p0.y;
+    x2 = p1.x;
+    y2 = p1.y;
+    width *= fmaxf(renderer->viewScaleX, renderer->viewScaleY);
+
+    float dx = x2 - x1;
+    float dy = y2 - y1;
+    float len = sqrtf(dx * dx + dy * dy);
+    if (len <= 0.0001f) {
+        WiiURenderer_appendQuad(renderer, -1, (WiiUVec2) { x1, y1 }, (WiiUVec2) { x1 + 1.0f, y1 }, (WiiUVec2) { x1, y1 + 1.0f }, 0.0f, 0.0f, 1.0f, 1.0f, color, alpha);
+        return;
+    }
+
+    float half = fmaxf(width, 1.0f) * 0.5f;
+    float nx = -dy / len * half;
+    float ny = dx / len * half;
+    WiiURenderer_appendQuad(
+        renderer,
+        -1,
+        (WiiUVec2) { x1 - nx, y1 - ny },
+        (WiiUVec2) { x2 - nx, y2 - ny },
+        (WiiUVec2) { x1 + nx, y1 + ny },
+        0.0f,
+        0.0f,
+        1.0f,
+        1.0f,
+        color,
+        alpha
+    );
+}
+
+static void WiiURenderer_drawLineColor(Renderer* base, float x1, float y1, float x2, float y2, float width, uint32_t color1, uint32_t color2, float alpha) {
+    WiiURenderer* renderer = (WiiURenderer*) base;
+
+    WiiUVec2 p0 = WiiURenderer_worldToGame(renderer, x1, y1);
+    WiiUVec2 p1 = WiiURenderer_worldToGame(renderer, x2, y2);
+    x1 = p0.x;
+    y1 = p0.y;
+    x2 = p1.x;
+    y2 = p1.y;
+    width *= fmaxf(renderer->viewScaleX, renderer->viewScaleY);
+
+    float dx = x2 - x1;
+    float dy = y2 - y1;
+    float len = sqrtf(dx * dx + dy * dy);
+    if (len <= 0.0001f) {
+        renderer->base.vtable->drawRectangle(base, x1, y1, x1 + 1.0f, y1 + 1.0f, color1, alpha, false);
+        return;
+    }
+
+    float half = fmaxf(width, 1.0f) * 0.5f;
+    float nx = -dy / len * half;
+    float ny = dx / len * half;
+    WiiURenderer_appendGradientQuad(
+        renderer,
+        -1,
+        (WiiUVec2) { x1 - nx, y1 - ny },
+        (WiiUVec2) { x2 - nx, y2 - ny },
+        (WiiUVec2) { x1 + nx, y1 + ny },
+        0.0f,
+        0.0f,
+        1.0f,
+        1.0f,
+        color1,
+        color2,
+        alpha
+    );
+}
+
+static void WiiURenderer_drawText(Renderer* base, const char* text, float x, float y, float xscale, float yscale, float angleDeg) {
+    WiiURenderer* renderer = (WiiURenderer*) base;
+    DataWin* dataWin = base->dataWin;
+
+    int32_t fontIndex = base->drawFont;
+    if (fontIndex < 0 || (uint32_t) fontIndex >= dataWin->font.count) return;
+
+    Font* font = &dataWin->font.fonts[fontIndex];
+    int32_t fontTpagIndex = font->tpagIndex;
+    if (fontTpagIndex < 0 || (uint32_t) fontTpagIndex >= dataWin->tpag.count) return;
+
+    TexturePageItem* fontTpag = &dataWin->tpag.items[fontTpagIndex];
+    if (fontTpag->texturePageId < 0 || (uint32_t) fontTpag->texturePageId >= renderer->texturePageCount) return;
+    if (!renderer->texturePages[fontTpag->texturePageId].ready) return;
+
+    GX2Texture* page = &renderer->texturePages[fontTpag->texturePageId].texture;
+    PreprocessedText processed = TextUtils_preprocessGmlText(text);
+    const char* processedText = processed.text;
+    int32_t textLen = (int32_t) strlen(processedText);
+    int32_t lineCount = TextUtils_countLines(processedText, textLen);
+    float totalHeight = (float) lineCount * (float) font->emSize;
+    float valignOffset = 0.0f;
+    if (base->drawValign == 1) valignOffset = -totalHeight / 2.0f;
+    else if (base->drawValign == 2) valignOffset = -totalHeight;
+
+    float angleRad = -angleDeg * ((float) M_PI / 180.0f);
+    Matrix4f transform;
+    x = WiiURenderer_snapPixel(x);
+    y = WiiURenderer_snapPixel(y);
+    Matrix4f_setTransform2D(&transform, x, y, xscale * font->scaleX, yscale * font->scaleY, angleRad);
+
+    float cursorY = valignOffset;
+    int32_t lineStart = 0;
+    repeat(lineCount, lineIdx) {
+        int32_t lineEnd = lineStart;
+        while (lineEnd < textLen && !TextUtils_isNewlineChar(processedText[lineEnd])) lineEnd++;
+        int32_t lineLen = lineEnd - lineStart;
+
+        float lineWidth = TextUtils_measureLineWidth(font, processedText + lineStart, lineLen);
+        float halignOffset = 0.0f;
+        if (base->drawHalign == 1) halignOffset = -lineWidth / 2.0f;
+        else if (base->drawHalign == 2) halignOffset = -lineWidth;
+
+        float cursorX = halignOffset;
+        int32_t pos = 0;
+        while (pos < lineLen) {
+            uint16_t ch = TextUtils_decodeUtf8(processedText + lineStart, lineLen, &pos);
+            FontGlyph* glyph = TextUtils_findGlyph(font, ch);
+            if (glyph == NULL) continue;
+            if (glyph->sourceWidth == 0 || glyph->sourceHeight == 0) {
+                cursorX += glyph->shift;
+                continue;
+            }
+
+            float localX0 = cursorX + glyph->offset;
+            float localY0 = cursorY;
+            float localX1 = localX0 + (float) glyph->sourceWidth;
+            float localY1 = localY0 + (float) glyph->sourceHeight;
+
+            float w0x, w0y, w1x, w1y, w2x, w2y;
+            Matrix4f_transformPoint(&transform, localX0, localY0, &w0x, &w0y);
+            Matrix4f_transformPoint(&transform, localX1, localY0, &w1x, &w1y);
+            Matrix4f_transformPoint(&transform, localX0, localY1, &w2x, &w2y);
+
+            WiiURenderer_appendQuad(
+                renderer,
+                fontTpag->texturePageId,
+                WiiURenderer_worldToGame(renderer, w0x, w0y),
+                WiiURenderer_worldToGame(renderer, w1x, w1y),
+                WiiURenderer_worldToGame(renderer, w2x, w2y),
+                (float) (fontTpag->sourceX + glyph->sourceX) / (float) page->surface.width,
+                (float) (fontTpag->sourceY + glyph->sourceY) / (float) page->surface.height,
+                (float) (fontTpag->sourceX + glyph->sourceX + glyph->sourceWidth) / (float) page->surface.width,
+                (float) (fontTpag->sourceY + glyph->sourceY + glyph->sourceHeight) / (float) page->surface.height,
+                base->drawColor,
+                base->drawAlpha
+            );
+
+            cursorX += glyph->shift;
+            if (pos < lineLen) {
+                int32_t savedPos = pos;
+                uint16_t nextCh = TextUtils_decodeUtf8(processedText + lineStart, lineLen, &pos);
+                pos = savedPos;
+                cursorX += TextUtils_getKerningOffset(glyph, nextCh);
+            }
+        }
+
+        cursorY += (float) font->emSize;
+        lineStart = TextUtils_skipNewline(processedText, lineEnd, textLen);
+    }
+
+    PreprocessedText_free(processed);
+}
+
+static void WiiURenderer_flush(Renderer* base) {
+    (void) base;
+}
+
+static int32_t WiiURenderer_createSpriteFromSurface(Renderer* base, int32_t surfaceID, int32_t x, int32_t y, int32_t w, int32_t h, bool removeback, bool smooth, int32_t xorig, int32_t yorig) {
+    (void) removeback;
+    (void) surfaceID;
+    (void) x;
+    (void) y;
+    (void) w;
+    (void) h;
+    (void) smooth;
+    (void) xorig;
+    (void) yorig;
+    (void) base;
+    WiiURenderer_bootLog("wiiu_renderer: createSpriteFromSurface unsupported on gpu path");
     return -1;
 }
-static void wiiuDeleteSprite(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t spriteIndex) {}
 
-static BlendFactors wiiuGpuGetBlendFactors(Renderer *renderer) {
-    WiiURenderer *wiiu = (WiiURenderer *)renderer;
-    return wiiu->blendFactors;
+static void WiiURenderer_deleteSprite(Renderer* base, int32_t spriteIndex) {
+    (void) base;
+    (void) spriteIndex;
 }
-static int32_t wiiuGpuGetBlendMode(Renderer *renderer) {
-    WiiURenderer *wiiu = (WiiURenderer *)renderer;
-    return wiiu->blendMode;
-}
-static void wiiuGpuSetBlendMode(Renderer *renderer, int32_t mode) {
-    WiiURenderer *wiiu = (WiiURenderer *)renderer;
-    wiiu->blendMode = mode;
-}
-static void wiiuGpuSetBlendModeExt(Renderer *renderer, int32_t sfactor, int32_t dfactor, int32_t sfactor_alpha, int32_t dfactor_alpha) {
-    WiiURenderer *wiiu = (WiiURenderer *)renderer;
-    wiiu->blendFactors.src = sfactor;
-    wiiu->blendFactors.dst = dfactor;
-    wiiu->blendFactors.srcAlpha = sfactor_alpha;
-    wiiu->blendFactors.dstAlpha = dfactor_alpha;
-}
-static void wiiuGpuSetBlendEnable(Renderer *renderer, bool enable) {
-    ((WiiURenderer *)renderer)->blendEnable = enable;
-}
-static void wiiuGpuSetAlphaTestEnable(Renderer *renderer, bool enable) {
-    ((WiiURenderer *)renderer)->alphaTestEnable = enable;
-}
-static bool wiiuGpuGetAlphaTestEnable(Renderer *renderer) {
-    return ((WiiURenderer *)renderer)->alphaTestEnable;
-}
-static void wiiuGpuSetAlphaTestRef(Renderer *renderer, uint8_t ref) {
-    ((WiiURenderer *)renderer)->alphaTestRef = ref;
-}
-static void wiiuGpuSetColorWriteEnable(Renderer *renderer, bool red, bool green, bool blue, bool alpha) {
-    WiiURenderer *wiiu = (WiiURenderer *)renderer;
-    wiiu->colorWriteR = red;
-    wiiu->colorWriteG = green;
-    wiiu->colorWriteB = blue;
-    wiiu->colorWriteA = alpha;
-}
-static void wiiuGpuGetColorWriteEnable(Renderer *renderer, bool *red, bool *green, bool *blue, bool *alpha) {
-    WiiURenderer *wiiu = (WiiURenderer *)renderer;
-    if (red) *red = wiiu->colorWriteR;
-    if (green) *green = wiiu->colorWriteG;
-    if (blue) *blue = wiiu->colorWriteB;
-    if (alpha) *alpha = wiiu->colorWriteA;
-}
-static bool wiiuGpuGetBlendEnable(Renderer *renderer) {
-    return ((WiiURenderer *)renderer)->blendEnable;
-}
-static void wiiuGpuSetFog(Renderer *renderer, bool enable, uint32_t color, float start, float end) {
-    (void)start;
-    (void)end;
-    WiiURenderer *wiiu = (WiiURenderer *)renderer;
-    wiiu->fogEnable = enable;
-    wiiu->fogColor = color;
-}
-static void wiiuDrawTile(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED RoomTile *tile, MAYBE_UNUSED float offsetX, MAYBE_UNUSED float offsetY) {}
-static void wiiuDrawSpriteTiled(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t tpagIndex, MAYBE_UNUSED float originX, MAYBE_UNUSED float originY, MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale, MAYBE_UNUSED bool tileX, MAYBE_UNUSED bool tileY, MAYBE_UNUSED float roomW, MAYBE_UNUSED float roomH, MAYBE_UNUSED uint32_t color, MAYBE_UNUSED float alpha) {}
-static void wiiuPrimitiveBegin(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t kind) {}
-static void wiiuPrimitiveBeginTexture(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t kind, MAYBE_UNUSED int32_t texture) {}
-static void wiiuPrimitiveEnd(MAYBE_UNUSED Renderer *renderer) {}
-static void wiiuDrawVertex(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float z, MAYBE_UNUSED uint32_t colour, MAYBE_UNUSED float alpha, MAYBE_UNUSED float u, MAYBE_UNUSED float v) {}
 
-static int32_t wiiuCreateSurface(Renderer *renderer, int32_t width, int32_t height) {
-    WiiURenderer *wiiu = (WiiURenderer *)renderer;
-    uint32_t id = wiiu->surfaceCount;
-    wiiuEnsureSurfaceCapacity(wiiu, id + 1);
-    wiiu->surfaceWidths[id] = width;
-    wiiu->surfaceHeights[id] = height;
-    wiiu->surfaceExistsFlag[id] = true;
-    return (int32_t)id;
-}
-static bool wiiuSurfaceExists(Renderer *renderer, int32_t surfaceID) {
-    WiiURenderer *wiiu = (WiiURenderer *)renderer;
-    if (surfaceID < 0 || (uint32_t)surfaceID >= wiiu->surfaceCount) return false;
-    return wiiu->surfaceExistsFlag[surfaceID];
-}
-static bool wiiuSetRenderTarget(MAYBE_UNUSED Renderer *renderer, int32_t surfaceID, MAYBE_UNUSED bool implicitApplicationSurface) {
-    if (surfaceID == APPLICATION_SURFACE_ID || surfaceID == RENDER_TARGET_HOST_FRAMEBUFFER) return true;
-    return wiiuSurfaceExists(renderer, surfaceID);
-}
-static int32_t wiiuEnsureApplicationSurface(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t width, MAYBE_UNUSED int32_t height) {
-    return APPLICATION_SURFACE_ID;
-}
-static float wiiuGetSurfaceWidth(Renderer *renderer, int32_t surfaceID) {
-    WiiURenderer *wiiu = (WiiURenderer *)renderer;
-    if (surfaceID < 0 || (uint32_t)surfaceID >= wiiu->surfaceCount) return 0.0f;
-    if (!wiiu->surfaceExistsFlag[surfaceID]) return 0.0f;
-    return (float)wiiu->surfaceWidths[surfaceID];
-}
-static float wiiuGetSurfaceHeight(Renderer *renderer, int32_t surfaceID) {
-    WiiURenderer *wiiu = (WiiURenderer *)renderer;
-    if (surfaceID < 0 || (uint32_t)surfaceID >= wiiu->surfaceCount) return 0.0f;
-    if (!wiiu->surfaceExistsFlag[surfaceID]) return 0.0f;
-    return (float)wiiu->surfaceHeights[surfaceID];
-}
-static void wiiuDrawSurface(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID, MAYBE_UNUSED int32_t srcLeft, MAYBE_UNUSED int32_t srcTop, MAYBE_UNUSED int32_t srcWidth, MAYBE_UNUSED int32_t srcHeight, MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale, MAYBE_UNUSED float angleDeg, MAYBE_UNUSED uint32_t color, MAYBE_UNUSED float alpha) {}
-static void wiiuDrawSurfaceColor(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID, MAYBE_UNUSED int32_t srcLeft, MAYBE_UNUSED int32_t srcTop, MAYBE_UNUSED int32_t srcWidth, MAYBE_UNUSED int32_t srcHeight, MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale, MAYBE_UNUSED float angleDeg, MAYBE_UNUSED uint32_t color1, MAYBE_UNUSED uint32_t color2, MAYBE_UNUSED uint32_t color3, MAYBE_UNUSED uint32_t color4, MAYBE_UNUSED float alpha) {}
-static void wiiuDrawSurfaceTiled(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID, MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale, MAYBE_UNUSED float roomW, MAYBE_UNUSED float roomH, MAYBE_UNUSED uint32_t color, MAYBE_UNUSED float alpha) {}
-static void wiiuSurfaceResize(Renderer *renderer, int32_t surfaceID, int32_t width, int32_t height) {
-    WiiURenderer *wiiu = (WiiURenderer *)renderer;
-    if (surfaceID < 0 || (uint32_t)surfaceID >= wiiu->surfaceCount) return;
-    if (!wiiu->surfaceExistsFlag[surfaceID]) return;
-    wiiu->surfaceWidths[surfaceID] = width;
-    wiiu->surfaceHeights[surfaceID] = height;
-}
-static void wiiuSurfaceFree(Renderer *renderer, int32_t surfaceID) {
-    WiiURenderer *wiiu = (WiiURenderer *)renderer;
-    if (surfaceID < 0 || (uint32_t)surfaceID >= wiiu->surfaceCount) return;
-    wiiu->surfaceExistsFlag[surfaceID] = false;
-    wiiu->surfaceWidths[surfaceID] = 0;
-    wiiu->surfaceHeights[surfaceID] = 0;
-}
-static void wiiuSurfaceCopy(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t destSurfaceID, MAYBE_UNUSED int32_t destX, MAYBE_UNUSED int32_t destY, MAYBE_UNUSED int32_t srcSurfaceID, MAYBE_UNUSED int32_t srcX, MAYBE_UNUSED int32_t srcY, MAYBE_UNUSED int32_t srcW, MAYBE_UNUSED int32_t srcH, MAYBE_UNUSED bool part) {}
-static bool wiiuSurfaceGetPixels(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID, MAYBE_UNUSED uint8_t *outRGBA) {
-    return false;
-}
-static void wiiuDrawTiledPart(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t tpagIndex, MAYBE_UNUSED int32_t srcX, MAYBE_UNUSED int32_t srcY, MAYBE_UNUSED int32_t srcW, MAYBE_UNUSED int32_t srcH, MAYBE_UNUSED float dstX, MAYBE_UNUSED float dstY, MAYBE_UNUSED float dstW, MAYBE_UNUSED float dstH, MAYBE_UNUSED uint32_t color, MAYBE_UNUSED float alpha) {}
+static void WiiURenderer_stub_endFrameEnd(Renderer* renderer) { (void)renderer; }
+static void WiiURenderer_stub_applyProjection(Renderer* renderer, const Matrix4f* viewMatrix, const Matrix4f* projectionMatrix) { (void)renderer; (void)viewMatrix; (void)projectionMatrix; }
+static void WiiURenderer_stub_setGuiProjection(Renderer* renderer, int32_t guiW, int32_t guiH, int32_t portW, int32_t portH, bool renderingToUserSurface) { (void)renderer; (void)guiW; (void)guiH; (void)portW; (void)portH; (void)renderingToUserSurface; }
+static void WiiURenderer_stub_drawSpritePartColor(Renderer* renderer, int32_t tpagIndex, float srcOffX, float srcOffY, float srcW, float srcH, float x, float y, float xscale, float yscale, float angleDeg, float pivotX, float pivotY, uint32_t color1, uint32_t color2, uint32_t color3, uint32_t color4, float alpha) { (void)renderer; (void)tpagIndex; (void)srcOffX; (void)srcOffY; (void)srcW; (void)srcH; (void)x; (void)y; (void)xscale; (void)yscale; (void)angleDeg; (void)pivotX; (void)pivotY; (void)color1; (void)color2; (void)color3; (void)color4; (void)alpha; }
+static void WiiURenderer_stub_drawSpritePos(Renderer* renderer, int32_t tpagIndex, float x1, float y1, float x2, float y2, float x3, float y3, float x4, float y4, float alpha) { (void)renderer; (void)tpagIndex; (void)x1; (void)y1; (void)x2; (void)y2; (void)x3; (void)y3; (void)x4; (void)y4; (void)alpha; }
+static void WiiURenderer_stub_drawRectangleColor(Renderer* renderer, float x1, float y1, float x2, float y2, uint32_t color1, uint32_t color2, uint32_t color3, uint32_t color4, float alpha, bool outline) { (void)renderer; (void)x1; (void)y1; (void)x2; (void)y2; (void)color1; (void)color2; (void)color3; (void)color4; (void)alpha; (void)outline; }
+static void WiiURenderer_stub_drawTriangle(Renderer *renderer, float x1, float y1, float x2, float y2, float x3, float y3, uint32_t color1, uint32_t color2, uint32_t color3, float alpha, bool outline) { (void)renderer; (void)x1; (void)y1; (void)x2; (void)y2; (void)x3; (void)y3; (void)color1; (void)color2; (void)color3; (void)alpha; (void)outline; }
+static void WiiURenderer_stub_drawGlyph(Renderer* renderer, uint16_t character, float x, float y, float xscale, float yscale) { (void)renderer; (void)character; (void)x; (void)y; (void)xscale; (void)yscale; }
+static void WiiURenderer_stub_drawGlyphRun(Renderer* renderer, const RendererGlyph* glyphs, int32_t count, float xscale, float yscale) { (void)renderer; (void)glyphs; (void)count; (void)xscale; (void)yscale; }
+static void WiiURenderer_stub_drawTextColor(Renderer* renderer, const char* text, float x, float y, float xscale, float yscale, float angleDeg, int32_t c1, int32_t c2, int32_t c3, int32_t c4, float alpha, float lineSeparation) { (void)renderer; (void)text; (void)x; (void)y; (void)xscale; (void)yscale; (void)angleDeg; (void)c1; (void)c2; (void)c3; (void)c4; (void)alpha; (void)lineSeparation; }
+static void WiiURenderer_stub_drawTextUI(Renderer* renderer, const char* text, float x, float y, float xscale, float yscale, float angleDeg, int32_t c1, int32_t c2, int32_t c3, int32_t c4, float alpha, float lineSeparation) { (void)renderer; (void)text; (void)x; (void)y; (void)xscale; (void)yscale; (void)angleDeg; (void)c1; (void)c2; (void)c3; (void)c4; (void)alpha; (void)lineSeparation; }
+static void WiiURenderer_stub_primitiveBegin(Renderer* renderer, int32_t primitiveType) { (void)renderer; (void)primitiveType; }
+static void WiiURenderer_stub_primitiveBeginTexture(Renderer* renderer, int32_t primitiveType, int32_t texture) { (void)renderer; (void)primitiveType; (void)texture; }
+static void WiiURenderer_stub_primitiveEnd(Renderer* renderer) { (void)renderer; }
+static void WiiURenderer_stub_drawVertex(Renderer* renderer, float x, float y, float z, uint32_t color, float alpha, float u, float v) { (void)renderer; (void)x; (void)y; (void)z; (void)color; (void)alpha; (void)u; (void)v; }
+static void WiiURenderer_stub_drawVertexBuffer(Renderer* renderer, VertexBuffer* buffer, int32_t primitive, int32_t texture, int32_t offset, int32_t count) { (void)renderer; (void)buffer; (void)primitive; (void)texture; (void)offset; (void)count; }
+static void WiiURenderer_stub_clearScreen(Renderer* renderer, uint32_t color, float alpha) { (void)renderer; (void)color; (void)alpha; }
+static BlendFactors WiiURenderer_stub_gpuGetBlendFactors(Renderer* renderer) { (void)renderer; return (BlendFactors){0}; }
+static int32_t WiiURenderer_stub_gpuGetBlendMode(Renderer* renderer) { (void)renderer; return 0; }
+static void WiiURenderer_stub_gpuSetBlendMode(Renderer* renderer, int32_t mode) { (void)renderer; (void)mode; }
+static void WiiURenderer_stub_gpuSetBlendModeExt(Renderer* renderer, int32_t sfactor, int32_t dfactor, int32_t sfactor_alpha, int32_t dfactor_alpha) { (void)renderer; (void)sfactor; (void)dfactor; (void)sfactor_alpha; (void)dfactor_alpha; }
+static void WiiURenderer_stub_gpuSetBlendEnable(Renderer* renderer, bool enable) { (void)renderer; (void)enable; }
+static void WiiURenderer_stub_gpuSetTexFilter(Renderer* renderer, bool enable) { (void)renderer; (void)enable; }
+static void WiiURenderer_stub_gpuSetAlphaTestEnable(Renderer* renderer, bool enable) { (void)renderer; (void)enable; }
+static bool WiiURenderer_stub_gpuGetAlphaTestEnable(Renderer* renderer) { (void)renderer; return false; }
+static void WiiURenderer_stub_gpuSetAlphaTestRef(Renderer* renderer, uint8_t ref) { (void)renderer; (void)ref; }
+static void WiiURenderer_stub_gpuSetColorWriteEnable(Renderer* renderer, bool red, bool green, bool blue, bool alpha) { (void)renderer; (void)red; (void)green; (void)blue; (void)alpha; }
+static void WiiURenderer_stub_gpuGetColorWriteEnable(Renderer* renderer, bool* red, bool* green, bool* blue, bool* alpha) { (void)renderer; (void)red; (void)green; (void)blue; (void)alpha; }
+static bool WiiURenderer_stub_gpuGetBlendEnable(Renderer* renderer) { (void)renderer; return false; }
+static void WiiURenderer_stub_gpuSetFog(Renderer* renderer, bool enable, uint32_t color, float start, float end) { (void)renderer; (void)enable; (void)color; (void)start; (void)end; }
+static void WiiURenderer_stub_drawTile(Renderer* renderer, RoomTile* tile, float offsetX, float offsetY) { (void)renderer; (void)tile; (void)offsetX; (void)offsetY; }
+static void WiiURenderer_stub_drawSpriteTiled(Renderer* renderer, int32_t tpagIndex, float originX, float originY, float x, float y, float xscale, float yscale, bool tileX, bool tileY, float roomW, float roomH, uint32_t color, float alpha) { (void)renderer; (void)tpagIndex; (void)originX; (void)originY; (void)x; (void)y; (void)xscale; (void)yscale; (void)tileX; (void)tileY; (void)roomW; (void)roomH; (void)color; (void)alpha; }
+static int32_t WiiURenderer_stub_createSurface(Renderer* renderer, int32_t width, int32_t height) { (void)renderer; (void)width; (void)height; return 0; }
+static bool WiiURenderer_stub_surfaceExists(Renderer* renderer, int32_t surfaceID) { (void)renderer; (void)surfaceID; return false; }
+static bool WiiURenderer_stub_setRenderTarget(Renderer* renderer, int32_t surfaceID, bool implicitApplicationSurface) { (void)renderer; (void)surfaceID; (void)implicitApplicationSurface; return false; }
+static int32_t WiiURenderer_stub_ensureApplicationSurface(Renderer* renderer, int32_t width, int32_t height) { (void)renderer; (void)width; (void)height; return 0; }
+static float WiiURenderer_stub_getSurfaceWidth(Renderer* renderer, int32_t surfaceID) { (void)renderer; (void)surfaceID; return 0.0f; }
+static float WiiURenderer_stub_getSurfaceHeight(Renderer* renderer, int32_t surfaceID) { (void)renderer; (void)surfaceID; return 0.0f; }
+static void WiiURenderer_stub_drawSurface(Renderer* renderer, int32_t surfaceID, int32_t srcLeft, int32_t srcTop, int32_t srcWidth, int32_t srcHeight, float x, float y, float xscale, float yscale, float angleDeg, uint32_t color, float alpha) { (void)renderer; (void)surfaceID; (void)srcLeft; (void)srcTop; (void)srcWidth; (void)srcHeight; (void)x; (void)y; (void)xscale; (void)yscale; (void)angleDeg; (void)color; (void)alpha; }
+static void WiiURenderer_stub_drawSurfaceColor(Renderer* renderer, int32_t surfaceID, int32_t srcLeft, int32_t srcTop, int32_t srcWidth, int32_t srcHeight, float x, float y, float xscale, float yscale, float angleDeg, uint32_t color1, uint32_t color2, uint32_t color3, uint32_t color4, float alpha) { (void)renderer; (void)surfaceID; (void)srcLeft; (void)srcTop; (void)srcWidth; (void)srcHeight; (void)x; (void)y; (void)xscale; (void)yscale; (void)angleDeg; (void)color1; (void)color2; (void)color3; (void)color4; (void)alpha; }
+static void WiiURenderer_stub_drawSurfaceTiled(Renderer* renderer, int32_t surfaceID, float x, float y, float xscale, float yscale, float roomW, float roomH, uint32_t color, float alpha) { (void)renderer; (void)surfaceID; (void)x; (void)y; (void)xscale; (void)yscale; (void)roomW; (void)roomH; (void)color; (void)alpha; }
+static void WiiURenderer_stub_surfaceResize(Renderer* renderer, int32_t surfaceID, int32_t width, int32_t height) { (void)renderer; (void)surfaceID; (void)width; (void)height; }
+static void WiiURenderer_stub_surfaceFree(Renderer* renderer, int32_t surfaceID) { (void)renderer; (void)surfaceID; }
+static void WiiURenderer_stub_surfaceCopy(Renderer* renderer, int32_t destSurfaceID, int32_t destX, int32_t destY, int32_t srcSurfaceID, int32_t srcX, int32_t srcY, int32_t srcW, int32_t srcH, bool part) { (void)renderer; (void)destSurfaceID; (void)destX; (void)destY; (void)srcSurfaceID; (void)srcX; (void)srcY; (void)srcW; (void)srcH; (void)part; }
+static bool WiiURenderer_stub_surfaceGetPixels(Renderer* renderer, int32_t surfaceID, uint8_t* outRGBA) { (void)renderer; (void)surfaceID; (void)outRGBA; return false; }
+static bool WiiURenderer_stub_surfaceSetPixels(Renderer* renderer, int32_t surfaceID, const uint8_t* rgba) { (void)renderer; (void)surfaceID; (void)rgba; return false; }
+static void WiiURenderer_stub_surfaceUploadPixels(Renderer* renderer, int32_t surfaceID, int32_t w, int32_t h, const uint8_t* rgba) { (void)renderer; (void)surfaceID; (void)w; (void)h; (void)rgba; }
+static void WiiURenderer_stub_drawTiledPart(Renderer* renderer, int32_t tpagIndex, int32_t srcX, int32_t srcY, int32_t srcW, int32_t srcH, float dstX, float dstY, float dstW, float dstH, uint32_t color, float alpha) { (void)renderer; (void)tpagIndex; (void)srcX; (void)srcY; (void)srcW; (void)srcH; (void)dstX; (void)dstY; (void)dstW; (void)dstH; (void)color; (void)alpha; }
+static void WiiURenderer_stub_gpuSetShader(Renderer* renderer, int32_t shaderIndex) { (void)renderer; (void)shaderIndex; }
+static void WiiURenderer_stub_gpuResetShader(Renderer* renderer) { (void)renderer; }
+static int32_t WiiURenderer_stub_shaderGetUniform(Renderer* renderer, int32_t shaderIndex, char* uniform) { (void)renderer; (void)shaderIndex; (void)uniform; return 0; }
+static int32_t WiiURenderer_stub_shaderGetSamplerIndex(Renderer* renderer, int32_t shaderIndex, char* uniform) { (void)renderer; (void)shaderIndex; (void)uniform; return 0; }
+static void WiiURenderer_stub_shaderSetUniformF(Renderer* renderer, int32_t handle, int32_t count, float value1, float value2, float value3, float value4) { (void)renderer; (void)handle; (void)count; (void)value1; (void)value2; (void)value3; (void)value4; }
+static void WiiURenderer_stub_shaderSetUniformFArray(Renderer* renderer, int32_t handle, float* values, uint32_t count) { (void)renderer; (void)handle; (void)values; (void)count; }
+static void WiiURenderer_stub_shaderSetUniformI(Renderer* renderer, int32_t handle, int32_t count, int32_t value1, int32_t value2, int32_t value3, int32_t value4) { (void)renderer; (void)handle; (void)count; (void)value1; (void)value2; (void)value3; (void)value4; }
+static uint32_t WiiURenderer_stub_spriteGetTexture(Renderer* renderer, int32_t tpagIndex) { (void)renderer; (void)tpagIndex; return 0; }
+static uint32_t WiiURenderer_stub_surfaceGetTexture(Renderer* renderer, int32_t surfaceID) { (void)renderer; (void)surfaceID; return 0; }
+static float WiiURenderer_stub_textureGetTexelWidth(Renderer* renderer, uint32_t texID) { (void)renderer; (void)texID; return 0.0f; }
+static float WiiURenderer_stub_textureGetTexelHeight(Renderer* renderer, uint32_t texID) { (void)renderer; (void)texID; return 0.0f; }
+static bool WiiURenderer_stub_textureGetUVs(Renderer* renderer, uint32_t texID, float* outUVs) { (void)renderer; (void)texID; (void)outUVs; return false; }
+static void WiiURenderer_stub_textureSetStage(Renderer* renderer, int32_t slot, uint32_t texID) { (void)renderer; (void)slot; (void)texID; }
+static bool WiiURenderer_stub_shaderIsCompiled(Renderer* renderer, int32_t shader) { (void)renderer; (void)shader; return false; }
+static bool WiiURenderer_stub_shadersSupported(void) { return false; }
+static void WiiURenderer_stub_setMatrix(Renderer* renderer, int32_t matrixType, Matrix4f matrix) { (void)renderer; (void)matrixType; (void)matrix; }
+static void WiiURenderer_stub_setDepthState(Renderer* renderer, bool test, bool write, bool cull) { (void)renderer; (void)test; (void)write; (void)cull; }
+static void WiiURenderer_stub_clearDepth(Renderer* renderer, float depth) { (void)renderer; (void)depth; }
 
-static void wiiuGpuSetShader(Renderer *renderer, int32_t shaderIndex) {
-    renderer->currentShader = shaderIndex;
-}
-static void wiiuGpuResetShader(Renderer *renderer) {
-    renderer->currentShader = -1;
-}
-static int32_t wiiuShaderGetUniform(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t shaderIndex, MAYBE_UNUSED char *uniform) {
-    return -1;
-}
-static int32_t wiiuShaderGetSamplerIndex(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t shaderIndex, MAYBE_UNUSED char *uniform) {
-    return -1;
-}
-static void wiiuShaderSetUniformF(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t handle, MAYBE_UNUSED int32_t count, MAYBE_UNUSED float v1, MAYBE_UNUSED float v2, MAYBE_UNUSED float v3, MAYBE_UNUSED float v4) {}
-static void wiiuShaderSetUniformFArray(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t handle, MAYBE_UNUSED float *values, MAYBE_UNUSED uint32_t count) {}
-static void wiiuShaderSetUniformI(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t handle, MAYBE_UNUSED int32_t count, MAYBE_UNUSED int32_t v1, MAYBE_UNUSED int32_t v2, MAYBE_UNUSED int32_t v3, MAYBE_UNUSED int32_t v4) {}
-static uint32_t wiiuSpriteGetTexture(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t tpagIndex) {
-    return 0;
-}
-static uint32_t wiiuSurfaceGetTexture(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID) {
-    return 0;
-}
-static float wiiuTextureGetTexelWidth(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED uint32_t texID) {
-    return 1.0f;
-}
-static float wiiuTextureGetTexelHeight(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED uint32_t texID) {
-    return 1.0f;
-}
-static bool wiiuTextureGetUVs(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED uint32_t texID, MAYBE_UNUSED float *outUVs) {
-    return false;
-}
-static void wiiuTextureSetStage(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t slot, MAYBE_UNUSED uint32_t texID) {}
-static bool wiiuShaderIsCompiled(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t shader) {
-    return false;
-}
-static bool wiiuShadersSupported(void) {
-    return false;
-}
-static void wiiuSetMatrix(Renderer *renderer, int32_t matrixType, Matrix4f matrix) {
-    if (matrixType >= 0 && matrixType < MATRICES_MAX) renderer->gmlMatrices[matrixType] = matrix;
-}
-static void wiiuGpuSetTexFilter(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED bool enable) {}
-
-static RendererVtable wiiuVtable;
+static RendererVtable WiiURendererVtable = {
+    .init = WiiURenderer_init,
+    .destroy = WiiURenderer_destroy,
+    .beginFrame = WiiURenderer_beginFrame,
+    .endFrameInit = WiiURenderer_endFrame,
+    .beginView = WiiURenderer_beginView,
+    .endView = WiiURenderer_endView,
+    .beginGUI = WiiURenderer_beginGUI,
+    .endGUI = WiiURenderer_endGUI,
+    .drawSprite = WiiURenderer_drawSprite,
+    .drawSpritePart = WiiURenderer_drawSpritePart,
+    .drawRectangle = WiiURenderer_drawRectangle,
+    .drawLine = WiiURenderer_drawLine,
+    .drawLineColor = WiiURenderer_drawLineColor,
+    .drawText = WiiURenderer_drawText,
+    .flush = WiiURenderer_flush,
+    .createSpriteFromSurface = WiiURenderer_createSpriteFromSurface,
+    .deleteSprite = WiiURenderer_deleteSprite,
+    .endFrameEnd = WiiURenderer_stub_endFrameEnd,
+    .applyProjection = WiiURenderer_stub_applyProjection,
+    .setGuiProjection = WiiURenderer_stub_setGuiProjection,
+    .drawSpritePartColor = WiiURenderer_stub_drawSpritePartColor,
+    .drawSpritePos = WiiURenderer_stub_drawSpritePos,
+    .drawRectangleColor = WiiURenderer_stub_drawRectangleColor,
+    .drawTriangle = WiiURenderer_stub_drawTriangle,
+    .drawGlyph = WiiURenderer_stub_drawGlyph,
+    .drawGlyphRun = WiiURenderer_stub_drawGlyphRun,
+    .drawTextColor = WiiURenderer_stub_drawTextColor,
+    .drawTextUI = WiiURenderer_stub_drawTextUI,
+    .primitiveBegin = WiiURenderer_stub_primitiveBegin,
+    .primitiveBeginTexture = WiiURenderer_stub_primitiveBeginTexture,
+    .primitiveEnd = WiiURenderer_stub_primitiveEnd,
+    .drawVertex = WiiURenderer_stub_drawVertex,
+    .drawVertexBuffer = WiiURenderer_stub_drawVertexBuffer,
+    .clearScreen = WiiURenderer_stub_clearScreen,
+    .gpuGetBlendFactors = WiiURenderer_stub_gpuGetBlendFactors,
+    .gpuGetBlendMode = WiiURenderer_stub_gpuGetBlendMode,
+    .gpuSetBlendMode = WiiURenderer_stub_gpuSetBlendMode,
+    .gpuSetBlendModeExt = WiiURenderer_stub_gpuSetBlendModeExt,
+    .gpuSetBlendEnable = WiiURenderer_stub_gpuSetBlendEnable,
+    .gpuSetTexFilter = WiiURenderer_stub_gpuSetTexFilter,
+    .gpuSetAlphaTestEnable = WiiURenderer_stub_gpuSetAlphaTestEnable,
+    .gpuGetAlphaTestEnable = WiiURenderer_stub_gpuGetAlphaTestEnable,
+    .gpuSetAlphaTestRef = WiiURenderer_stub_gpuSetAlphaTestRef,
+    .gpuSetColorWriteEnable = WiiURenderer_stub_gpuSetColorWriteEnable,
+    .gpuGetColorWriteEnable = WiiURenderer_stub_gpuGetColorWriteEnable,
+    .gpuGetBlendEnable = WiiURenderer_stub_gpuGetBlendEnable,
+    .gpuSetFog = WiiURenderer_stub_gpuSetFog,
+    .drawTile = WiiURenderer_stub_drawTile,
+    .drawSpriteTiled = WiiURenderer_stub_drawSpriteTiled,
+    .createSurface = WiiURenderer_stub_createSurface,
+    .surfaceExists = WiiURenderer_stub_surfaceExists,
+    .setRenderTarget = WiiURenderer_stub_setRenderTarget,
+    .ensureApplicationSurface = WiiURenderer_stub_ensureApplicationSurface,
+    .getSurfaceWidth = WiiURenderer_stub_getSurfaceWidth,
+    .getSurfaceHeight = WiiURenderer_stub_getSurfaceHeight,
+    .drawSurface = WiiURenderer_stub_drawSurface,
+    .drawSurfaceColor = WiiURenderer_stub_drawSurfaceColor,
+    .drawSurfaceTiled = WiiURenderer_stub_drawSurfaceTiled,
+    .surfaceResize = WiiURenderer_stub_surfaceResize,
+    .surfaceFree = WiiURenderer_stub_surfaceFree,
+    .surfaceCopy = WiiURenderer_stub_surfaceCopy,
+    .surfaceGetPixels = WiiURenderer_stub_surfaceGetPixels,
+    .surfaceSetPixels = WiiURenderer_stub_surfaceSetPixels,
+    .surfaceUploadPixels = WiiURenderer_stub_surfaceUploadPixels,
+    .drawTiledPart = WiiURenderer_stub_drawTiledPart,
+    .gpuSetShader = WiiURenderer_stub_gpuSetShader,
+    .gpuResetShader = WiiURenderer_stub_gpuResetShader,
+    .shaderGetUniform = WiiURenderer_stub_shaderGetUniform,
+    .shaderGetSamplerIndex = WiiURenderer_stub_shaderGetSamplerIndex,
+    .shaderSetUniformF = WiiURenderer_stub_shaderSetUniformF,
+    .shaderSetUniformFArray = WiiURenderer_stub_shaderSetUniformFArray,
+    .shaderSetUniformI = WiiURenderer_stub_shaderSetUniformI,
+    .spriteGetTexture = WiiURenderer_stub_spriteGetTexture,
+    .surfaceGetTexture = WiiURenderer_stub_surfaceGetTexture,
+    .textureGetTexelWidth = WiiURenderer_stub_textureGetTexelWidth,
+    .textureGetTexelHeight = WiiURenderer_stub_textureGetTexelHeight,
+    .textureGetUVs = WiiURenderer_stub_textureGetUVs,
+    .textureSetStage = WiiURenderer_stub_textureSetStage,
+    .shaderIsCompiled = WiiURenderer_stub_shaderIsCompiled,
+    .shadersSupported = WiiURenderer_stub_shadersSupported,
+    .setMatrix = WiiURenderer_stub_setMatrix,
+    .setDepthState = WiiURenderer_stub_setDepthState,
+    .clearDepth = WiiURenderer_stub_clearDepth,
+};
 
 Renderer* WiiURenderer_create(void) {
-    WiiURenderer *wiiu = (WiiURenderer *)safeCalloc(1, sizeof(WiiURenderer));
-    wiiu->base.vtable = &wiiuVtable;
-    wiiuVtable.init = wiiuInit;
-    wiiuVtable.destroy = wiiuDestroy;
-    wiiuVtable.beginFrame = wiiuBeginFrame;
-    wiiuVtable.endFrameInit = wiiuEndFrameInit;
-    wiiuVtable.endFrameEnd = wiiuEndFrameEnd;
-    wiiuVtable.beginView = wiiuBeginView;
-    wiiuVtable.endView = wiiuEndView;
-    wiiuVtable.applyProjection = wiiuApplyProjection;
-    wiiuVtable.beginGUI = wiiuBeginGUI;
-    wiiuVtable.setGuiProjection = wiiuSetGuiProjection;
-    wiiuVtable.endGUI = wiiuEndGUI;
-    wiiuVtable.drawSprite = wiiuDrawSprite;
-    wiiuVtable.drawSpritePart = wiiuDrawSpritePart;
-    wiiuVtable.drawSpritePartColor = wiiuDrawSpritePartColor;
-    wiiuVtable.drawSpritePos = wiiuDrawSpritePos;
-    wiiuVtable.drawRectangle = wiiuDrawRectangle;
-    wiiuVtable.drawRectangleColor = wiiuDrawRectangleColor;
-    wiiuVtable.drawLine = wiiuDrawLine;
-    wiiuVtable.drawTriangle = wiiuDrawTriangle;
-    wiiuVtable.drawLineColor = wiiuDrawLineColor;
-    wiiuVtable.drawText = wiiuDrawText;
-    wiiuVtable.drawTextColor = wiiuDrawTextColor;
-    wiiuVtable.flush = wiiuFlush;
-    wiiuVtable.clearScreen = wiiuClearScreen;
-    wiiuVtable.createSpriteFromSurface = wiiuCreateSpriteFromSurface;
-    wiiuVtable.deleteSprite = wiiuDeleteSprite;
-    wiiuVtable.gpuGetBlendFactors = wiiuGpuGetBlendFactors;
-    wiiuVtable.gpuGetBlendMode = wiiuGpuGetBlendMode;
-    wiiuVtable.gpuSetBlendMode = wiiuGpuSetBlendMode;
-    wiiuVtable.gpuSetBlendModeExt = wiiuGpuSetBlendModeExt;
-    wiiuVtable.gpuSetBlendEnable = wiiuGpuSetBlendEnable;
-    wiiuVtable.gpuSetAlphaTestEnable = wiiuGpuSetAlphaTestEnable;
-    wiiuVtable.gpuGetAlphaTestEnable = wiiuGpuGetAlphaTestEnable;
-    wiiuVtable.gpuSetAlphaTestRef = wiiuGpuSetAlphaTestRef;
-    wiiuVtable.gpuSetColorWriteEnable = wiiuGpuSetColorWriteEnable;
-    wiiuVtable.gpuGetColorWriteEnable = wiiuGpuGetColorWriteEnable;
-    wiiuVtable.gpuGetBlendEnable = wiiuGpuGetBlendEnable;
-    wiiuVtable.gpuSetTexFilter = wiiuGpuSetTexFilter;
-    wiiuVtable.gpuSetFog = wiiuGpuSetFog;
-    wiiuVtable.drawTile = wiiuDrawTile;
-    wiiuVtable.drawSpriteTiled = wiiuDrawSpriteTiled;
-    wiiuVtable.primitiveBegin = wiiuPrimitiveBegin;
-    wiiuVtable.primitiveBeginTexture = wiiuPrimitiveBeginTexture;
-    wiiuVtable.primitiveEnd = wiiuPrimitiveEnd;
-    wiiuVtable.drawVertex = wiiuDrawVertex;
-    wiiuVtable.createSurface = wiiuCreateSurface;
-    wiiuVtable.surfaceExists = wiiuSurfaceExists;
-    wiiuVtable.setRenderTarget = wiiuSetRenderTarget;
-    wiiuVtable.ensureApplicationSurface = wiiuEnsureApplicationSurface;
-    wiiuVtable.getSurfaceWidth = wiiuGetSurfaceWidth;
-    wiiuVtable.getSurfaceHeight = wiiuGetSurfaceHeight;
-    wiiuVtable.drawSurface = wiiuDrawSurface;
-    wiiuVtable.drawSurfaceColor = wiiuDrawSurfaceColor;
-    wiiuVtable.drawSurfaceTiled = wiiuDrawSurfaceTiled;
-    wiiuVtable.surfaceResize = wiiuSurfaceResize;
-    wiiuVtable.surfaceFree = wiiuSurfaceFree;
-    wiiuVtable.surfaceCopy = wiiuSurfaceCopy;
-    wiiuVtable.surfaceGetPixels = wiiuSurfaceGetPixels;
-    wiiuVtable.drawTiledPart = wiiuDrawTiledPart;
-    wiiuVtable.gpuSetShader = wiiuGpuSetShader;
-    wiiuVtable.gpuResetShader = wiiuGpuResetShader;
-    wiiuVtable.shaderGetUniform = wiiuShaderGetUniform;
-    wiiuVtable.shaderGetSamplerIndex = wiiuShaderGetSamplerIndex;
-    wiiuVtable.shaderSetUniformF = wiiuShaderSetUniformF;
-    wiiuVtable.shaderSetUniformFArray = wiiuShaderSetUniformFArray;
-    wiiuVtable.shaderSetUniformI = wiiuShaderSetUniformI;
-    wiiuVtable.spriteGetTexture = wiiuSpriteGetTexture;
-    wiiuVtable.surfaceGetTexture = wiiuSurfaceGetTexture;
-    wiiuVtable.textureGetTexelWidth = wiiuTextureGetTexelWidth;
-    wiiuVtable.textureGetTexelHeight = wiiuTextureGetTexelHeight;
-    wiiuVtable.textureGetUVs = wiiuTextureGetUVs;
-    wiiuVtable.textureSetStage = wiiuTextureSetStage;
-    wiiuVtable.shaderIsCompiled = wiiuShaderIsCompiled;
-    wiiuVtable.shadersSupported = wiiuShadersSupported;
-    wiiuVtable.setMatrix = wiiuSetMatrix;
-    wiiu->base.drawColor = 0xFFFFFF;
-    wiiu->base.drawAlpha = 1.0f;
-    wiiu->base.drawFont = -1;
-    wiiu->base.drawHalign = 0;
-    wiiu->base.drawValign = 0;
-    wiiu->base.circlePrecision = 24;
-    wiiu->base.currentShader = -1;
-    Matrix4f_identity(&wiiu->base.gmlMatrices[MATRIX_WORLD]);
-    wiiu->blendEnable = true;
-    wiiu->blendMode = bm_normal;
-    wiiu->blendFactors.src = bm_src_alpha;
-    wiiu->blendFactors.dst = bm_inv_src_alpha;
-    wiiu->blendFactors.srcAlpha = bm_src_alpha;
-    wiiu->blendFactors.dstAlpha = bm_inv_src_alpha;
-    wiiu->alphaTestEnable = false;
-    wiiu->alphaTestRef = 0;
-    wiiu->colorWriteR = wiiu->colorWriteG = wiiu->colorWriteB = wiiu->colorWriteA = true;
-    wiiu->fogEnable = false;
-    wiiu->fogColor = 0;
-    wiiu->base.currentShader = -1;
-    return (Renderer *)wiiu;
+    WiiURenderer_bootLog("wiiu_renderer: create begin");
+    WiiURenderer* renderer = safeCalloc(1, sizeof(WiiURenderer));
+    renderer->base.vtable = &WiiURendererVtable;
+    renderer->base.drawColor = 0xFFFFFF;
+    renderer->base.drawAlpha = 1.0f;
+    renderer->base.drawFont = -1;
+    WiiURenderer_bootLog("wiiu_renderer: create end");
+    return (Renderer*) renderer;
+}
+
+void WiiURenderer_setClearColor(WiiURenderer* renderer, uint32_t color) {
+    renderer->clearR = (uint8_t) BGR_R(color);
+    renderer->clearG = (uint8_t) BGR_G(color);
+    renderer->clearB = (uint8_t) BGR_B(color);
+}
+
+void WiiURenderer_runStartupSmokeTest(uint32_t frameCount) {
+    (void) frameCount;
 }
