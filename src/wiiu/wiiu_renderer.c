@@ -979,7 +979,8 @@ static void WiiURenderer_endView(Renderer* base) {
     (void) base;
 }
 
-static void WiiURenderer_beginGUI(Renderer* base, int32_t guiW, int32_t guiH, int32_t portX, int32_t portY, int32_t portW, int32_t portH) {
+static void WiiURenderer_beginGUI(Renderer* base, int32_t guiW, int32_t guiH, int32_t portX, int32_t portY, int32_t portW, int32_t portH, int32_t targetSurfaceId) {
+    (void)targetSurfaceId; // surface targets are not used on Wii U yet
     WiiURenderer_beginView(base, 0, 0, guiW, guiH, portX, portY, portW, portH, 0.0f);
 }
 
@@ -1351,7 +1352,8 @@ static void WiiURenderer_drawLineColor(Renderer* base, float x1, float y1, float
     );
 }
 
-static void WiiURenderer_drawText(Renderer* base, const char* text, float x, float y, float xscale, float yscale, float angleDeg) {
+static void WiiURenderer_drawText(Renderer* base, const char* text, float x, float y, float xscale, float yscale, float angleDeg, float lineSeparation) {
+    (void)lineSeparation;
     WiiURenderer* renderer = (WiiURenderer*) base;
     DataWin* dataWin = base->dataWin;
 
