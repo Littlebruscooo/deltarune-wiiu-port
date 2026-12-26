@@ -1,0 +1,35 @@
+# Wii U build (devkitPro devkitPPC + wut). NOT YET TESTED ON A REAL BUILD.
+# Usage: make -f Makefile.wiiu   (needs DEVKITPRO and DEVKITPPC set)
+
+TARGET   := cinnamon
+BUILD    := build/wiiu
+DEFINES  := -DENABLE_WAD14 -DENABLE_WAD16 -DENABLE_WAD17 -DENABLE_WIIU_RENDERER -D__WIIU__
+INCLUDES := -Isrc -Isrc/backends -Isrc/wiiu -Ivendor -Ivendor/stb/ds -Ivendor/stb/image -Ivendor/stb/vorbis -Ivendor/miniaudio -Ivendor/glad/include
+
+SRCS := $(wildcard src/*.c) \
+        $(wildcard src/default_font/*.c) \
+        $(wildcard src/image/*.c) \
+        $(wildcard src/nativeScripts/*/*.c) \
+        src/wiiu/main.c src/wiiu/platform.c src/wiiu/wiiu_renderer.c \
+        vendor/bzip2/*.c vendor/miniz/*.c
+
+OBJS := $(patsubst %.c,$(BUILD)/%.o,$(SRCS))
+
+CC      := $(DEVKITPPC)/bin/powerpc-eabi-gcc
+CFLAGS  := -std=gnu11 -O2 -g -mcpu=750 -meabi -mhard-float $(DEFINES) $(INCLUDES) $(shell $(DEVKITPRO)/portlibs/ppc/bin/powerpc-eabi-pkg-config --cflags wut 2>/dev/null)
+LDFLAGS := -specs=$(DEVKITPRO)/wut/share/wut.specs
+
+$(BUILD)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
+
+$(BUILD)/$(TARGET).elf: $(OBJS)
+	$(CC) $(LDFLAGS) $^ -o $@
+
+$(BUILD)/$(TARGET).rpx: $(BUILD)/$(TARGET).elf
+	elf2rpl $< $@
+
+clean:
+	rm -rf build
+
+.PHONY: clean
